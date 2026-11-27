@@ -35,6 +35,8 @@ services:
       - CLIENT_ID=${CLIENT_ID}
       - CLIENT_SECRET=${CLIENT_SECRET}
       - AZURE_ISSUER=${AZURE_ISSUER}
+      - AZURE_AUDIENCE=${AZURE_AUDIENCE:-}
+      - AZURE_JWKS_URI=${AZURE_JWKS_URI:-}
     depends_on:
       postgres_db:
         condition: service_healthy

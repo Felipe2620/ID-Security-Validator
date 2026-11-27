@@ -1,7 +1,9 @@
+import path from 'node:path';
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
 
 dotenv.config();
+dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
 
 // Configuración del Pool de conexiones a PostgreSQL usando los datos del Docker Compose
 export const pool = new Pool({

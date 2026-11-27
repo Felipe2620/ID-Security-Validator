@@ -1,12 +1,21 @@
-import type { TeamMemberAccount } from '../types/security';
+import type {
+  RoleCode,
+  RolePermissions,
+  TeamMemberAccount,
+  VerifiedJwtMetadata,
+} from '../types/security';
 
 const JWT_STORAGE_KEY = 'ipv_entra_jwt';
 const PKCE_VERIFIER_KEY = 'ipv_msal_pkce_verifier';
 const PKCE_STATE_KEY = 'ipv_msal_pkce_state';
+const PKCE_NONCE_KEY = 'ipv_msal_oidc_nonce';
+const PKCE_SCOPE_KEY = 'ipv_msal_requested_scope';
 const PKCE_TENANT_KEY = 'ipv_msal_tenant_id';
 const PKCE_CLIENT_KEY = 'ipv_msal_client_id';
 
 export interface DecodedEntraClaims {
+  aud?: string | string[];
+  iss?: string;
   oid?: string;
   sub?: string;
   name?: string;
@@ -17,14 +26,101 @@ export interface DecodedEntraClaims {
   roles?: string[];
   scp?: string;
   exp?: number;
+  nonce?: string;
+}
+
+export class EntraAuthHttpError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'EntraAuthHttpError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
 }
 
 export interface EntraAuthResult {
   jwt: string;
   claims: DecodedEntraClaims;
-  hasAdminRole: boolean;
+  appRole: RoleCode | null;
   account: TeamMemberAccount;
+  tokenValidation?: VerifiedJwtMetadata;
 }
+
+const ROLE_METADATA: Record<
+  RoleCode,
+  {
+    label: string;
+    avatarBg: string;
+    acceptedValues: readonly string[];
+    permissions: RolePermissions;
+  }
+> = {
+  Administrador_Global: {
+    label: 'Administrador Global',
+    avatarBg: '0284c7',
+    acceptedValues: [
+      'administrador_global',
+      'admin',
+      'global_admin',
+      'globaladmin',
+      'global administrator',
+      'administrator',
+      'administrador',
+    ],
+    permissions: {
+      canViewDashboard: true,
+      canViewAuditLogs: true,
+      canExecuteRemediation: true,
+      canManageModulesAndRoles: true,
+    },
+  },
+  Administrador_Remediacion: {
+    label: 'Admin Remediación',
+    avatarBg: '2563eb',
+    acceptedValues: [
+      'administrador_remediacion',
+      'admin_remediacion',
+      'remediacion',
+      'remediation_admin',
+      'remediation',
+      'operador_remediacion',
+    ],
+    permissions: {
+      canViewDashboard: true,
+      canViewAuditLogs: true,
+      canExecuteRemediation: true,
+      canManageModulesAndRoles: false,
+    },
+  },
+  Auditor_Lectura: {
+    label: 'Auditor Lectura',
+    avatarBg: '475569',
+    acceptedValues: [
+      'auditor_lectura',
+      'auditor',
+      'lectura',
+      'reader',
+      'security_reader',
+      'auditor_seguridad',
+    ],
+    permissions: {
+      canViewDashboard: true,
+      canViewAuditLogs: true,
+      canExecuteRemediation: false,
+      canManageModulesAndRoles: false,
+    },
+  },
+};
 
 function base64UrlEncode(buffer: Uint8Array): string {
   let binary = '';
@@ -38,10 +134,14 @@ function base64UrlEncode(buffer: Uint8Array): string {
     .replace(/=+$/, '');
 }
 
-async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
-  const randomBytes = new Uint8Array(32);
+function generateRandomBase64Url(byteLength = 24): string {
+  const randomBytes = new Uint8Array(byteLength);
   window.crypto.getRandomValues(randomBytes);
-  const verifier = base64UrlEncode(randomBytes);
+  return base64UrlEncode(randomBytes);
+}
+
+async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const verifier = generateRandomBase64Url(32);
   const encoder = new TextEncoder();
   const data = encoder.encode(verifier);
   const digest = await window.crypto.subtle.digest('SHA-256', data);
@@ -49,6 +149,18 @@ async function generatePkcePair(): Promise<{ verifier: string; challenge: string
   return { verifier, challenge };
 }
 
+function getInitialsFromFullName(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return fullName.slice(0, 2).toUpperCase() || 'ID';
+}
+
+/**
+ * Decodifica únicamente para inspección visual en cliente.
+ * NUNCA se usa como sustituto de la verificación criptográfica JWKS en el Backend.
+ */
 export function decodeEntraJwt(token: string): DecodedEntraClaims | null {
   try {
     const parts = token.trim().split('.');
@@ -68,73 +180,70 @@ export function decodeEntraJwt(token: string): DecodedEntraClaims | null {
   }
 }
 
-export function checkHasAdminClaim(claims: DecodedEntraClaims): boolean {
-  const roles = Array.isArray(claims.roles) ? claims.roles : [];
-  const scopes =
-    typeof claims.scp === 'string'
-      ? claims.scp.split(' ').map((s) => s.trim())
-      : [];
-  const wids = Array.isArray((claims as Record<string, unknown>).wids)
-    ? ((claims as Record<string, unknown>).wids as string[])
-    : [];
+/**
+ * Resuelve el Rol de Aplicación exclusivamente a partir del arreglo `roles` del JWT.
+ * Respeta la jerarquía: Administrador_Global > Administrador_Remediacion > Auditor_Lectura.
+ */
+export function resolveAppRoleFromJwtRoles(rawRoles?: unknown): RoleCode | null {
+  if (!Array.isArray(rawRoles)) {
+    return null;
+  }
+  const normalized = rawRoles
+    .filter((r): r is string => typeof r === 'string')
+    .map((r) => r.trim().toLowerCase())
+    .filter(Boolean);
 
-  const accepted = [
-    'admin',
-    'administrator',
-    'administrador',
-    'global admin',
-    'global administrator',
-    'security administrator',
-    'administrador_global',
-    'administrador_remediacion',
-    '62e90394-69f5-4237-9190-012177145e10', // Global Administrator
-    '194ae4cb-b126-40b2-bd5b-6091b380977d', // Security Administrator
-    '9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3', // Application Administrator
+  if (normalized.length === 0) {
+    return null;
+  }
+
+  const orderedRoles: RoleCode[] = [
+    'Administrador_Global',
+    'Administrador_Remediacion',
+    'Auditor_Lectura',
   ];
 
-  const pool = [...roles, ...scopes, ...wids].map((c) => String(c).toLowerCase());
-  return pool.some((c) => accepted.includes(c));
+  for (const roleCode of orderedRoles) {
+    const meta = ROLE_METADATA[roleCode];
+    if (meta.acceptedValues.some((val) => normalized.includes(val))) {
+      return roleCode;
+    }
+  }
+
+  return null;
 }
 
-export function mapClaimsToTeamAccount(claims: DecodedEntraClaims): TeamMemberAccount {
-  const email =
-    claims.preferred_username ||
-    claims.upn ||
-    claims.email ||
-    'admin@entraid.onmicrosoft.com';
-  const fullName = claims.name || email.split('@')[0];
-  const parts = fullName.trim().split(/\s+/);
-  const initials =
-    parts.length >= 2
-      ? `${parts[0][0]}${parts[1][0]}`.toUpperCase()
-      : fullName.slice(0, 2).toUpperCase();
-
-  const roles = Array.isArray(claims.roles) ? claims.roles : [];
-  const scopes =
-    typeof claims.scp === 'string'
-      ? claims.scp.split(' ').filter(Boolean)
-      : [];
-
-  const isAdmin = checkHasAdminClaim(claims);
+export function buildTeamAccountFromVerifiedBackend(
+  backendUser: {
+    oid: string;
+    upn: string;
+    name: string;
+    tenantId: string;
+    roles: string[];
+    appRole: RoleCode;
+    roleLabel?: string;
+    permissionFlags?: RolePermissions;
+  },
+  tokenValidation?: VerifiedJwtMetadata
+): TeamMemberAccount {
+  const roleCode = backendUser.appRole;
+  const meta = ROLE_METADATA[roleCode] || ROLE_METADATA.Auditor_Lectura;
+  const fullName = backendUser.name || backendUser.upn.split('@')[0];
 
   return {
-    id: claims.oid || claims.sub || 'entra-authenticated-user',
+    id: backendUser.oid,
     fullName,
     shortName: fullName,
-    email,
-    roleCode: isAdmin ? 'Administrador_Global' : 'Auditor_Lectura',
-    roleLabel: isAdmin ? 'Entra ID Admin' : 'Sin Rol Admin',
-    avatarBg: '0284c7',
-    initials,
-    scopes: roles.length > 0 ? roles : scopes.length > 0 ? scopes : ['Admin'],
+    email: backendUser.upn,
+    roleCode,
+    roleLabel: backendUser.roleLabel || meta.label,
+    avatarBg: meta.avatarBg,
+    initials: getInitialsFromFullName(fullName),
+    scopes: backendUser.roles.length > 0 ? backendUser.roles : [roleCode],
     description:
-      'Sesión autenticada mediante Microsoft Entra ID (MSAL OAuth 2.0 PKCE) con validación de claims JWT.',
-    permissions: {
-      canViewDashboard: isAdmin,
-      canViewAuditLogs: isAdmin,
-      canExecuteRemediation: isAdmin,
-      canManageModulesAndRoles: isAdmin,
-    },
+      'Sesión verificada criptográficamente en Backend mediante JWKS (RS256), Emisor (iss), Receptor (aud) y App Roles de Entra ID.',
+    permissions: backendUser.permissionFlags || { ...meta.permissions },
+    tokenValidation,
   };
 }
 
@@ -154,136 +263,278 @@ export function getSavedEntraJwt(): string | null {
   }
 }
 
+function clearTransientPkceParams(): void {
+  try {
+    window.sessionStorage.removeItem(PKCE_VERIFIER_KEY);
+    window.sessionStorage.removeItem(PKCE_STATE_KEY);
+    window.sessionStorage.removeItem(PKCE_NONCE_KEY);
+    window.sessionStorage.removeItem(PKCE_SCOPE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export function clearEntraJwtSession(): void {
   try {
     window.sessionStorage.removeItem(JWT_STORAGE_KEY);
-    window.sessionStorage.removeItem(PKCE_VERIFIER_KEY);
-    window.sessionStorage.removeItem(PKCE_STATE_KEY);
+    clearTransientPkceParams();
   } catch {
     // ignore
   }
 }
 
 /**
- * Inicia el flujo MSAL OAuth 2.0 Authorization Code + PKCE contra Microsoft Entra ID
+ * Valida el token JWT contra los dos middlewares del Backend (`GET /api/auth/me`):
+ * 1. `authenticateEntraJwt` (JWKS RS256, iss, tid, aud === CLIENT_ID, exp)
+ * 2. `requireAnyAppRole` (App Role válido asignado en el Tenant dentro de `roles`)
+ */
+export async function verifyJwtSessionWithBackend(
+  apiBaseUrl: string,
+  rawJwt: string,
+  csrfToken: string
+): Promise<EntraAuthResult> {
+  const cleanJwt = rawJwt.trim().replace(/^Bearer\s+/i, '');
+  const decodedClaims = decodeEntraJwt(cleanJwt);
+
+  if (!decodedClaims) {
+    throw new EntraAuthHttpError(
+      400,
+      'MALFORMED_JWT',
+      'El token ingresado no tiene una estructura JWT válida (header.payload.signature).'
+    );
+  }
+
+  const response = await fetch(`${apiBaseUrl.replace(/\/+$/, '')}/api/auth/me`, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${cleanJwt}`,
+      'X-Requested-With': 'XMLHttpRequest',
+      'X-CSRF-Token': csrfToken,
+    },
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    status?: string;
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+    user?: {
+      oid: string;
+      upn: string;
+      name: string;
+      tenantId: string;
+      roles: string[];
+      appRole: RoleCode;
+      roleLabel?: string;
+      permissionFlags?: RolePermissions;
+    };
+    tokenValidation?: VerifiedJwtMetadata;
+  };
+
+  if (!response.ok || !payload.user || !payload.user.appRole) {
+    throw new EntraAuthHttpError(
+      response.status,
+      payload.code || (response.status === 403 ? 'FORBIDDEN_ROLE' : 'UNAUTHORIZED_JWT'),
+      payload.message ||
+        'El Backend rechazó el token JWT durante la validación criptográfica o de autorización.',
+      payload.details
+    );
+  }
+
+  const account = buildTeamAccountFromVerifiedBackend(
+    payload.user,
+    payload.tokenValidation
+  );
+
+  saveEntraJwtSession(cleanJwt);
+
+  return {
+    jwt: cleanJwt,
+    claims: decodedClaims,
+    appRole: payload.user.appRole,
+    account,
+    tokenValidation: payload.tokenValidation,
+  };
+}
+
+/**
+ * Inicia el flujo OIDC / OAuth 2.0 Authorization Code + PKCE (S256) + state + nonce
+ * contra Microsoft Entra ID solicitando emisión de `access_token` propio para nuestra API
+ * (`api://<CLIENT_ID>/access_as_user`) firmado con el JWKS del App Registration.
  */
 export async function startEntraMsalLoginRedirect(
   tenantId: string,
   clientId: string
 ): Promise<void> {
+  const cleanTenant = tenantId.trim();
+  const cleanClient = clientId.trim();
   const { verifier, challenge } = await generatePkcePair();
-  const stateBytes = new Uint8Array(16);
-  window.crypto.getRandomValues(stateBytes);
-  const state = base64UrlEncode(stateBytes);
+  const state = generateRandomBase64Url(20);
+  const nonce = generateRandomBase64Url(20);
+  const requestedScope = `openid profile email api://${cleanClient}/access_as_user`;
 
   window.sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
   window.sessionStorage.setItem(PKCE_STATE_KEY, state);
-  window.sessionStorage.setItem(PKCE_TENANT_KEY, tenantId);
-  window.sessionStorage.setItem(PKCE_CLIENT_KEY, clientId);
+  window.sessionStorage.setItem(PKCE_NONCE_KEY, nonce);
+  window.sessionStorage.setItem(PKCE_SCOPE_KEY, requestedScope);
+  window.sessionStorage.setItem(PKCE_TENANT_KEY, cleanTenant);
+  window.sessionStorage.setItem(PKCE_CLIENT_KEY, cleanClient);
 
   const redirectUri = window.location.origin;
   const params = new URLSearchParams({
-    client_id: clientId,
+    client_id: cleanClient,
     response_type: 'code',
     redirect_uri: redirectUri,
     response_mode: 'query',
-    scope: `openid profile email api://${clientId}/.default`,
+    scope: requestedScope,
     state,
+    nonce,
     code_challenge: challenge,
     code_challenge_method: 'S256',
     prompt: 'select_account',
   });
 
-  // Fallback de scope estándar OIDC si el App Registration usa scopes openid profile
-  const scopesParam = 'openid profile email';
-  params.set('scope', scopesParam);
-
   const authorizeUrl = `https://login.microsoftonline.com/${encodeURIComponent(
-    tenantId
+    cleanTenant
   )}/oauth2/v2.0/authorize?${params.toString()}`;
 
   window.location.assign(authorizeUrl);
 }
 
+function tokenAudienceMatchesClient(
+  claims: DecodedEntraClaims | null,
+  expectedClientId: string
+): boolean {
+  if (!claims || !claims.aud) return false;
+  const cleanId = expectedClientId.trim().toLowerCase();
+  const accepted = [cleanId, `api://${cleanId}`];
+  if (typeof claims.aud === 'string') {
+    return accepted.includes(claims.aud.trim().toLowerCase());
+  }
+  if (Array.isArray(claims.aud)) {
+    return claims.aud.some(
+      (a) => typeof a === 'string' && accepted.includes(a.trim().toLowerCase())
+    );
+  }
+  return false;
+}
+
 /**
- * Procesa el retorno desde Microsoft Entra ID (?code=... o #id_token=...) y obtiene el JWT
+ * Procesa el retorno desde Microsoft Entra ID (?code=...&state=...),
+ * verifica protección anti-CSRF (`state`), intercambia el código por el `access_token`
+ * propio de nuestra API (`aud === CLIENT_ID`), y valida firma JWKS + App Roles contra el Backend.
  */
 export async function handleEntraRedirectIfPresent(
   apiBaseUrl: string,
   defaultTenantId: string,
-  defaultClientId: string
+  defaultClientId: string,
+  csrfToken: string
 ): Promise<EntraAuthResult | null> {
   const url = new URL(window.location.href);
   const code = url.searchParams.get('code');
+  const returnedState = url.searchParams.get('state');
   const errorParam = url.searchParams.get('error');
 
-  // Limpiar parámetros OAuth de la barra de direcciones si existen
   if (code || errorParam) {
     window.history.replaceState({}, document.title, window.location.pathname);
   }
 
   if (errorParam) {
+    const savedClient =
+      window.sessionStorage.getItem(PKCE_CLIENT_KEY) || defaultClientId;
+    clearTransientPkceParams();
     const desc = url.searchParams.get('error_description') || errorParam;
-    throw new Error(`Entra ID rechazó el inicio de sesión: ${desc}`);
+    if (
+      desc.includes('AADSTS650053') ||
+      desc.includes('AADSTS500011') ||
+      errorParam === 'invalid_resource'
+    ) {
+      throw new Error(
+        `Falta exponer el scope de la API en Azure Portal (App registrations -> Expose an API): cree el scope "api://${savedClient}/access_as_user" y ajuste "requestedAccessTokenVersion": 2 en el Manifiesto. Detalle Entra ID: ${desc}`
+      );
+    }
+    throw new Error(`Microsoft Entra ID rechazó el inicio de sesión: ${desc}`);
   }
 
   if (!code) {
     return null;
   }
 
+  const expectedState = window.sessionStorage.getItem(PKCE_STATE_KEY) || '';
+  const expectedNonce = window.sessionStorage.getItem(PKCE_NONCE_KEY) || '';
   const verifier = window.sessionStorage.getItem(PKCE_VERIFIER_KEY) || '';
   const tenantId =
     window.sessionStorage.getItem(PKCE_TENANT_KEY) || defaultTenantId;
   const clientId =
     window.sessionStorage.getItem(PKCE_CLIENT_KEY) || defaultClientId;
+  const requestedScope =
+    window.sessionStorage.getItem(PKCE_SCOPE_KEY) ||
+    `openid profile email api://${clientId}/access_as_user`;
 
-  let data: {
-    id_token?: string;
-    access_token?: string;
-    error?: string;
-    error_description?: string;
-  } | null = null;
+  clearTransientPkceParams();
 
-  // 1. Intentar intercambio seguro a través de nuestro Backend (usa CLIENT_SECRET servidor-a-servidor)
+  // Validación estricta de parámetro OAuth `state` contra ataques Login CSRF
+  if (!expectedState || !returnedState || returnedState !== expectedState) {
+    throw new EntraAuthHttpError(
+      401,
+      'INVALID_OAUTH_STATE',
+      'Validación de seguridad fallida: El parámetro OAuth "state" no coincide con la solicitud iniciada (posible intento CSRF o sesión expirada).'
+    );
+  }
+
+  let candidateJwt = '';
+
+  // 1. Intercambio servidor-a-servidor en Backend (incluye CLIENT_SECRET + validación JWKS inmediata)
   try {
-    const backendRes = await fetch(`${apiBaseUrl.replace(/\/+$/, '')}/api/auth/exchange-code`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        code,
-        codeVerifier: verifier,
-        redirectUri: window.location.origin,
-      }),
-    });
+    const backendRes = await fetch(
+      `${apiBaseUrl.replace(/\/+$/, '')}/api/auth/exchange-code`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify({
+          code,
+          codeVerifier: verifier,
+          redirectUri: window.location.origin,
+          scope: requestedScope,
+        }),
+      }
+    );
 
     if (backendRes.ok) {
-      const bData = await backendRes.json();
-      data = {
-        id_token: bData.idToken,
-        access_token: bData.accessToken,
+      const bData = (await backendRes.json()) as {
+        jwt?: string;
+        accessToken?: string;
+        idToken?: string;
       };
+      const tokenFromBackend = bData.jwt || bData.accessToken || bData.idToken || '';
+      if (tokenFromBackend.trim()) {
+        candidateJwt = tokenFromBackend.trim();
+      }
     } else {
       const errJson = await backendRes.json().catch(() => ({}));
-      console.warn('Aviso en backend exchange:', errJson);
+      console.warn('Aviso en /api/auth/exchange-code:', errJson);
     }
   } catch (backendErr) {
     console.warn(
-      'No se pudo completar intercambio vía backend, probando directo a Microsoft:',
+      'No se pudo completar intercambio vía /api/auth/exchange-code, intentando flujo SPA PKCE directo:',
       backendErr
     );
   }
 
-  // 2. Fallback: intercambio directo contra el endpoint token de Microsoft Entra ID
-  if (!data || (!data.id_token && !data.access_token)) {
+  // 2. Fallback PKCE directo si el App Registration está registrado como SPA público
+  if (!candidateJwt) {
     const tokenEndpoint = `https://login.microsoftonline.com/${encodeURIComponent(
       tenantId
     )}/oauth2/v2.0/token`;
 
     const body = new URLSearchParams({
       client_id: clientId,
-      scope: 'openid profile email',
+      scope: requestedScope,
       code,
       redirect_uri: window.location.origin,
       grant_type: 'authorization_code',
@@ -298,53 +549,52 @@ export async function handleEntraRedirectIfPresent(
       body: body.toString(),
     });
 
-    data = (await response.json()) as {
+    const data = (await response.json()) as {
       id_token?: string;
       access_token?: string;
       error?: string;
       error_description?: string;
     };
+
+    if (!response.ok || (!data.id_token && !data.access_token)) {
+      throw new Error(
+        data.error_description ||
+          data.error ||
+          'No se pudo intercambiar el código de autorización con Microsoft Entra ID.'
+      );
+    }
+
+    // Priorizamos el `access_token` propio emitido para nuestra API (`aud === CLIENT_ID`)
+    const accessClaims = data.access_token ? decodeEntraJwt(data.access_token) : null;
+    const idClaims = data.id_token ? decodeEntraJwt(data.id_token) : null;
+
+    if (data.access_token && tokenAudienceMatchesClient(accessClaims, clientId)) {
+      candidateJwt = data.access_token;
+    } else if (data.id_token && tokenAudienceMatchesClient(idClaims, clientId)) {
+      candidateJwt = data.id_token;
+    } else {
+      candidateJwt = data.access_token || data.id_token || '';
+    }
   }
 
-  if (!data || (!data.id_token && !data.access_token)) {
-    throw new Error(
-      data?.error_description ||
-        data?.error ||
-        'No se pudo intercambiar el código de autorización por un JWT de Microsoft Entra ID.'
+  if (!candidateJwt) {
+    throw new Error('Microsoft Entra ID no retornó un token JWT válido para esta aplicación.');
+  }
+
+  // Verificar coincidencia de nonce OIDC si es un id_token que lo incluye
+  const decodedCandidate = decodeEntraJwt(candidateJwt);
+  if (
+    expectedNonce &&
+    decodedCandidate?.nonce &&
+    decodedCandidate.nonce !== expectedNonce
+  ) {
+    throw new EntraAuthHttpError(
+      401,
+      'INVALID_OIDC_NONCE',
+      'El claim "nonce" del token OIDC no coincide con la sesión iniciada (protección anti-replay).'
     );
   }
 
-  // Preferimos el token que contenga los claims de roles/identidad
-  const idClaims = data.id_token ? decodeEntraJwt(data.id_token) : null;
-  const accessClaims = data.access_token ? decodeEntraJwt(data.access_token) : null;
-
-  let chosenToken = data.id_token || data.access_token!;
-  let chosenClaims = idClaims || accessClaims;
-
-  if (
-    accessClaims &&
-    checkHasAdminClaim(accessClaims) &&
-    (!idClaims || !checkHasAdminClaim(idClaims))
-  ) {
-    chosenToken = data.access_token!;
-    chosenClaims = accessClaims;
-  }
-
-  if (!chosenClaims) {
-    throw new Error('El token recibido de Microsoft Entra ID no pudo ser decodificado.');
-  }
-
-  const hasAdminRole = checkHasAdminClaim(chosenClaims);
-  const account = mapClaimsToTeamAccount(chosenClaims);
-
-  if (hasAdminRole) {
-    saveEntraJwtSession(chosenToken);
-  }
-
-  return {
-    jwt: chosenToken,
-    claims: chosenClaims,
-    hasAdminRole,
-    account,
-  };
+  // 3. Verificación obligatoria en Backend: Middleware Autenticación (JWKS + iss + aud) + Middleware Autorización (App Roles)
+  return verifyJwtSessionWithBackend(apiBaseUrl, candidateJwt, csrfToken);
 }

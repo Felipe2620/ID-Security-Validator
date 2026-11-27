@@ -12,6 +12,14 @@ export interface RolePermissions {
   canManageModulesAndRoles: boolean;
 }
 
+export interface VerifiedJwtMetadata {
+  alg: string;
+  kid: string;
+  issuer: string;
+  audience: string;
+  expiresAt: string;
+}
+
 export interface TeamMemberAccount {
   id: string;
   fullName: string;
@@ -24,6 +32,7 @@ export interface TeamMemberAccount {
   scopes: string[];
   description: string;
   permissions: RolePermissions;
+  tokenValidation?: VerifiedJwtMetadata;
 }
 
 export interface IpAccessRecord {

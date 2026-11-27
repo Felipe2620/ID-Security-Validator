@@ -30,14 +30,12 @@ import {
   sanitizeTextInput,
 } from './utils/securityValidation';
 import {
-  checkHasAdminClaim,
   clearEntraJwtSession,
-  decodeEntraJwt,
+  EntraAuthHttpError,
   getSavedEntraJwt,
   handleEntraRedirectIfPresent,
-  mapClaimsToTeamAccount,
-  saveEntraJwtSession,
   startEntraMsalLoginRedirect,
+  verifyJwtSessionWithBackend,
 } from './utils/msalEntraClient';
 
 type ThemePreference = 'light' | 'dark' | 'system';
@@ -461,10 +459,13 @@ export function App() {
         const errBody = await scanRes.json().catch(() => ({}));
         setGraphErrorModal({
           open: true,
-          missingScope: 'Claim JWT: Admin',
+          missingScope:
+            scanRes.status === 401
+              ? `Autenticación JWKS (${errBody.code || '401'})`
+              : `Autorización App Role (${errBody.code || '403'})`,
           reason:
             errBody.message ||
-            'Acceso denegado: Su JWT de Entra ID no contiene el permiso "Admin" en sus claims.',
+            'Acceso denegado: Su sesión JWT no superó la verificación de firma JWKS o no cuenta con un Rol de Aplicación autorizado.',
         });
         return false;
       }
@@ -522,27 +523,17 @@ export function App() {
         const msalResult = await handleEntraRedirectIfPresent(
           envConfig.apiBaseUrl,
           envConfig.defaultTenantId,
-          envConfig.defaultClientId
+          envConfig.defaultClientId,
+          csrfToken
         );
         if (!active) return;
 
         if (msalResult) {
-          if (!msalResult.hasAdminRole) {
-            const receivedRoles = (msalResult.claims.roles || []).join(', ') || 'Ninguno';
-            setGraphErrorModal({
-              open: true,
-              missingScope: 'Rol de Aplicación: Admin (Entra ID)',
-              reason: `Autenticación exitosa en Microsoft como "${msalResult.account.email}", pero su cuenta no tiene asignado el rol "Admin" en el App Registration de Entra ID. Roles detectados en el JWT: [${receivedRoles}].`,
-            });
-            showToast('Acceso denegado: Se requiere el rol Admin en Entra ID.', 'warning');
-            return;
-          }
-
           setCurrentUser(msalResult.account);
           setIsAuthenticated(true);
           setActiveTab('dashboard');
           showToast(
-            `Autenticado con Entra ID como ${msalResult.account.fullName} (Rol Admin validado).`,
+            `Autenticado con Entra ID como ${msalResult.account.fullName} (${msalResult.account.roleLabel}).`,
             'success'
           );
           await syncScanAndAuditFromBackend(msalResult.jwt);
@@ -551,22 +542,35 @@ export function App() {
 
         const existingJwt = getSavedEntraJwt();
         if (existingJwt) {
-          const claims = decodeEntraJwt(existingJwt);
-          if (claims && checkHasAdminClaim(claims)) {
-            const acc = mapClaimsToTeamAccount(claims);
-            setCurrentUser(acc);
+          try {
+            const verifiedSession = await verifyJwtSessionWithBackend(
+              envConfig.apiBaseUrl,
+              existingJwt,
+              csrfToken
+            );
+            if (!active) return;
+            setCurrentUser(verifiedSession.account);
             setIsAuthenticated(true);
-            await syncScanAndAuditFromBackend(existingJwt);
+            await syncScanAndAuditFromBackend(verifiedSession.jwt);
+          } catch {
+            clearEntraJwtSession();
           }
         }
       } catch (err) {
         if (!active) return;
-        const msg = err instanceof Error ? err.message : 'Error en retorno MSAL Entra ID';
-        console.error('❌ Error procesando retorno de Microsoft Entra ID:', err);
+        clearEntraJwtSession();
+        const msg = err instanceof Error ? err.message : 'Error en retorno OIDC Entra ID';
+        const scopeLabel =
+          err instanceof EntraAuthHttpError
+            ? err.status === 403
+              ? `Autorización RBAC (${err.code})`
+              : `Autenticación JWKS/OIDC (${err.code})`
+            : 'Intercambio OAuth / Permisos Entra ID';
+        console.error('❌ Error procesando sesión de Microsoft Entra ID:', err);
         setGraphErrorModal({
           open: true,
-          missingScope: 'Intercambio OAuth / Permisos Entra ID',
-          reason: `No se pudo completar el acceso con Entra ID: ${msg}`,
+          missingScope: scopeLabel,
+          reason: msg,
         });
         showToast(msg, 'warning');
       }
@@ -580,7 +584,7 @@ export function App() {
   const handleMsalEntraLogin = async () => {
     try {
       setIsLoggingIn(true);
-      showToast('Redirigiendo a Microsoft Entra ID (MSAL OAuth 2.0 PKCE)...', 'info');
+      showToast('Redirigiendo a Microsoft Entra ID (OIDC PKCE + JWKS)...', 'info');
       await startEntraMsalLoginRedirect(tenantIdInput, clientIdInput);
     } catch (error) {
       setIsLoggingIn(false);
@@ -594,39 +598,24 @@ export function App() {
     try {
       setIsLoggingIn(true);
 
-      // Validación con token JWT de Microsoft Entra ID
+      // Validación criptográfica obligatoria en Backend (JWKS RS256 + iss + aud + App Role)
       if (jwtTokenInput.trim().length > 20) {
         const rawJwt = jwtTokenInput.trim().replace(/^Bearer\s+/i, '');
-        const claims = decodeEntraJwt(rawJwt);
-        if (!claims) {
-          setIsLoggingIn(false);
-          showToast('El token JWT ingresado no tiene un formato válido.', 'warning');
-          return;
-        }
+        const verified = await verifyJwtSessionWithBackend(
+          envConfig.apiBaseUrl,
+          rawJwt,
+          csrfToken
+        );
 
-        if (!checkHasAdminClaim(claims)) {
-          setIsLoggingIn(false);
-          setGraphErrorModal({
-            open: true,
-            missingScope: 'Claim JWT: Admin',
-            reason:
-              'El token JWT fue decodificado, pero no posee el permiso "Admin" en sus claims (roles/scp/wids).',
-          });
-          showToast('Acceso denegado: El JWT no tiene el claim Admin.', 'warning');
-          return;
-        }
-
-        saveEntraJwtSession(rawJwt);
-        const mappedAcc = mapClaimsToTeamAccount(claims);
-        setCurrentUser(mappedAcc);
+        setCurrentUser(verified.account);
         setIsAuthenticated(true);
         setActiveTab('dashboard');
         setIsLoggingIn(false);
         showToast(
-          `JWT Admin verificado: ${mappedAcc.fullName} (${mappedAcc.email}).`,
+          `JWT verificado por JWKS: ${verified.account.fullName} (${verified.account.roleLabel}).`,
           'success'
         );
-        await syncScanAndAuditFromBackend(rawJwt);
+        await syncScanAndAuditFromBackend(verified.jwt);
         return;
       }
 
@@ -637,8 +626,23 @@ export function App() {
       );
     } catch (error) {
       setIsLoggingIn(false);
-      console.error('Error durante el inicio de sesión:', error);
-      showToast('Error al procesar la solicitud de inicio de sesión.', 'warning');
+      clearEntraJwtSession();
+      const msg =
+        error instanceof Error
+          ? error.message
+          : 'Error al validar el token JWT contra el Backend.';
+      const scopeLabel =
+        error instanceof EntraAuthHttpError
+          ? error.status === 403
+            ? `Autorización App Role (${error.code})`
+            : `Autenticación JWKS (${error.code})`
+          : 'Validación JWT en Servidor';
+      setGraphErrorModal({
+        open: true,
+        missingScope: scopeLabel,
+        reason: msg,
+      });
+      showToast(msg, 'warning');
     }
   };
 
@@ -701,10 +705,13 @@ export function App() {
         const errData = await response.json().catch(() => ({}));
         setGraphErrorModal({
           open: true,
-          missingScope: 'Claim JWT: Admin',
+          missingScope:
+            response.status === 401
+              ? `Autenticación JWKS (${errData.code || '401'})`
+              : `App Role Requerido: Administrador_Remediacion / Administrador_Global`,
           reason:
             errData.message ||
-            'No autorizado: El endpoint de remediación requiere un JWT de Entra ID con el claim "Admin".',
+            'No autorizado: El endpoint de remediación exige un JWT verificado con rol Administrador_Remediacion o Administrador_Global.',
         });
         return;
       }
@@ -763,10 +770,13 @@ export function App() {
         const errData = await response.json().catch(() => ({}));
         setGraphErrorModal({
           open: true,
-          missingScope: 'Claim JWT: Admin',
+          missingScope:
+            response.status === 401
+              ? `Autenticación JWKS (${errData.code || '401'})`
+              : `Autorización App Role (${errData.code || '403'})`,
           reason:
             errData.message ||
-            'El endpoint /api/security/scan requiere un JWT de Entra ID con el claim "Admin".',
+            'El endpoint /api/security/scan requiere un JWT verificado con un App Role válido del Tenant.',
         });
         return;
       }
@@ -1203,15 +1213,24 @@ export function App() {
                         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 font-sans mb-1">
                           Sesión Microsoft Entra ID
                         </div>
-                        <div className="text-slate-600 dark:text-slate-300">
-                          <span className="text-slate-400 font-sans">Rol:</span> {currentUser.roleLabel}
+                        <div className="text-slate-600 dark:text-slate-300 truncate">
+                          <span className="text-slate-400 font-sans">App Role:</span> {currentUser.roleCode}
                         </div>
                         <div className="text-slate-600 dark:text-slate-300 truncate">
                           <span className="text-slate-400 font-sans">Tenant:</span> {envConfig.defaultTenantId}
                         </div>
-                        <div className="text-slate-600 dark:text-slate-300">
-                          <span className="text-slate-400 font-sans">Estado:</span> Token JWT Verificado
+                        <div className="text-slate-600 dark:text-slate-300 truncate">
+                          <span className="text-slate-400 font-sans">Firma JWKS:</span>{' '}
+                          {currentUser.tokenValidation
+                            ? `${currentUser.tokenValidation.alg} (kid: ${currentUser.tokenValidation.kid.slice(0, 10)}…)`
+                            : 'RS256 Verificada'}
                         </div>
+                        {currentUser.tokenValidation && (
+                          <div className="text-slate-600 dark:text-slate-300 truncate">
+                            <span className="text-slate-400 font-sans">Receptor:</span>{' '}
+                            {currentUser.tokenValidation.audience}
+                          </div>
+                        )}
                       </div>
 
                       <div className="py-2 px-4 border-b border-slate-100 dark:border-slate-700/60">
@@ -1357,7 +1376,7 @@ export function App() {
                 <form onSubmit={handleLoginSubmit} className="space-y-3">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
-                      Token Bearer JWT (con claim &quot;Admin&quot;):
+                      Token Bearer JWT (firmado por Entra ID con App Role asignado):
                     </label>
                     <textarea
                       rows={3}

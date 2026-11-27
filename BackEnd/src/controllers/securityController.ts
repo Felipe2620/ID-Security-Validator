@@ -1,9 +1,12 @@
 import { Request, Response } from 'express';
 import { pool } from '../config/db';
+import { buildAuthenticatedUserFromVerifiedToken } from '../middlewares/authenticationMiddleware';
+import { getSupportedAppRolesCatalog } from '../middlewares/authorizationMiddleware';
 import {
   EntraGraphService,
   RemediationActionCode,
 } from '../services/entraGraphService';
+import { getDefaultEntraJwksVerifier } from '../services/entraJwksVerifier';
 
 const ACTION_LABELS: Record<string, string> = {
   ENFORCE_MFA: 'Requerir MFA Forzoso',
@@ -18,6 +21,15 @@ const VALID_MVP_ACTIONS: RemediationActionCode[] = [
   'REVOKE_SESSION',
   'DISABLE_ACCOUNT',
 ];
+
+function isSafeRedirectUri(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 async function fetchFormattedAuditAndScores() {
   const logsResult = await pool.query(
@@ -74,6 +86,35 @@ async function fetchFormattedAuditAndScores() {
   return { formattedLogs, formattedScores };
 }
 
+export const getRbacAndJwksMetadata = (_req: Request, res: Response) => {
+  const verifierSummary = getDefaultEntraJwksVerifier().getPublicConfigSummary();
+  return res.status(200).json({
+    status: 'success',
+    oidcVerification: verifierSummary,
+    supportedAppRoles: getSupportedAppRolesCatalog(),
+  });
+};
+
+export const probeLiveTenantJwks = async (_req: Request, res: Response) => {
+  try {
+    const probeResult = await getDefaultEntraJwksVerifier().probeLiveJwksEndpoint();
+    return res.status(200).json({
+      status: 'success',
+      message:
+        'Llaves públicas de firma JWKS obtenidas y cacheadas exitosamente desde Microsoft Entra ID.',
+      jwks: probeResult,
+    });
+  } catch (error: unknown) {
+    const errMsg = error instanceof Error ? error.message : 'Error consultando JWKS';
+    return res.status(502).json({
+      status: 'error',
+      code: 'JWKS_PROBE_FAILED',
+      message: 'No fue posible descargar las llaves públicas JWKS del Tenant en Entra ID.',
+      technical_reason: errMsg,
+    });
+  }
+};
+
 export const verifyTenantConnection = async (req: Request, res: Response) => {
   try {
     const result = await EntraGraphService.testConnection();
@@ -85,6 +126,7 @@ export const verifyTenantConnection = async (req: Request, res: Response) => {
         organization: result.organizationName,
         tenant_id: result.tenantId,
         authenticated_admin: req.authUser?.upn || null,
+        app_role: req.authUser?.appRole || null,
         roles: req.authUser?.roles || [],
       },
     });
@@ -111,35 +153,62 @@ export const getAuthenticatedProfile = (req: Request, res: Response) => {
 
   return res.status(200).json({
     status: 'success',
-    message: 'Token JWT validado correctamente contra Microsoft Entra ID.',
+    message:
+      'Token JWT verificado criptográficamente (JWKS RS256, Emisor, Receptor) y autorizado por App Role del Tenant.',
     user: {
       oid: req.authUser.oid,
+      sub: req.authUser.sub,
       upn: req.authUser.upn,
       name: req.authUser.name,
       tenantId: req.authUser.tenantId,
       roles: req.authUser.roles,
       scopes: req.authUser.scopes,
+      appRole: req.authUser.appRole,
+      roleLabel: req.authUser.roleLabel,
+      permissions: req.authUser.permissions,
+      permissionFlags: req.authUser.permissionFlags,
       isAdmin: req.authUser.isAdmin,
+    },
+    tokenValidation: {
+      alg: req.authUser.tokenMeta.alg,
+      kid: req.authUser.tokenMeta.kid,
+      issuer: req.authUser.tokenMeta.issuer,
+      audience: req.authUser.tokenMeta.audience,
+      expiresAt: new Date(req.authUser.tokenMeta.expiresAt * 1000).toISOString(),
+      jwksUri: req.authUser.tokenMeta.jwksUri,
     },
   });
 };
 
 /**
  * POST /api/auth/exchange-code
- * Intercambia el Authorization Code recibido de Entra ID por tokens JWT (id_token y access_token).
+ * Intercambia el Authorization Code + PKCE recibido de Entra ID solicitando el scope
+ * propio de nuestra API (`api://<CLIENT_ID>/access_as_user`), y verifica criptográficamente
+ * el `access_token` resultante contra el JWKS (`?appid=<CLIENT_ID>`), `iss` v2.0 y `aud`.
  */
 export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
   try {
-    const { code, codeVerifier, redirectUri } = req.body as {
+    const { code, codeVerifier, redirectUri, scope } = req.body as {
       code?: string;
       codeVerifier?: string;
       redirectUri?: string;
+      scope?: string;
     };
 
-    if (!code) {
+    if (!code || typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({
         status: 'error',
+        code: 'MISSING_AUTH_CODE',
         message: 'El parámetro "code" es requerido para intercambiar el token.',
+      });
+    }
+
+    const effectiveRedirectUri = (redirectUri || 'http://localhost:3000').trim();
+    if (!isSafeRedirectUri(effectiveRedirectUri)) {
+      return res.status(400).json({
+        status: 'error',
+        code: 'INVALID_REDIRECT_URI',
+        message: 'El parámetro "redirectUri" no tiene un formato URL válido.',
       });
     }
 
@@ -147,20 +216,32 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
     const clientId = process.env.CLIENT_ID?.trim() || '';
     const clientSecret = process.env.CLIENT_SECRET?.trim() || '';
 
-    const tokenEndpoint = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+    const defaultApiScope =
+      process.env.AZURE_API_SCOPE?.trim() ||
+      `openid profile email api://${clientId}/access_as_user`;
+
+    const effectiveScope =
+      typeof scope === 'string' && scope.trim().length > 0 && scope.length <= 250
+        ? scope.trim()
+        : defaultApiScope;
+
+    const tokenEndpoint = `https://login.microsoftonline.com/${encodeURIComponent(
+      tenantId
+    )}/oauth2/v2.0/token`;
 
     const bodyParams = new URLSearchParams({
       client_id: clientId,
+      scope: effectiveScope,
       grant_type: 'authorization_code',
-      code,
-      redirect_uri: redirectUri || 'http://localhost:3000',
+      code: code.trim(),
+      redirect_uri: effectiveRedirectUri,
     });
 
     if (clientSecret) {
       bodyParams.append('client_secret', clientSecret);
     }
-    if (codeVerifier) {
-      bodyParams.append('code_verifier', codeVerifier);
+    if (codeVerifier && typeof codeVerifier === 'string' && codeVerifier.trim()) {
+      bodyParams.append('code_verifier', codeVerifier.trim());
     }
 
     const tokenRes = await fetch(tokenEndpoint, {
@@ -169,6 +250,7 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: bodyParams.toString(),
+      signal: AbortSignal.timeout(8000),
     });
 
     const tokenData = (await tokenRes.json()) as Record<string, unknown>;
@@ -177,6 +259,7 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
       console.warn('⚠️ Error en token endpoint de Microsoft Entra ID:', tokenData);
       return res.status(tokenRes.status).json({
         status: 'error',
+        code: 'ENTRA_TOKEN_EXCHANGE_FAILED',
         message:
           typeof tokenData.error_description === 'string'
             ? tokenData.error_description
@@ -187,19 +270,91 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
       });
     }
 
+    const accessToken =
+      typeof tokenData.access_token === 'string' ? tokenData.access_token.trim() : '';
+    const idToken =
+      typeof tokenData.id_token === 'string' ? tokenData.id_token.trim() : '';
+
+    if (!accessToken && !idToken) {
+      return res.status(502).json({
+        status: 'error',
+        code: 'MISSING_TOKENS',
+        message: 'Microsoft Entra ID no retornó access_token ni id_token.',
+      });
+    }
+
+    const verifier = getDefaultEntraJwksVerifier();
+
+    // Prioridad 1: Verificar el `access_token` propio emitido para nuestra API (`api://<CLIENT_ID>/access_as_user`)
+    let verifiedJwt = '';
+    let tokenKind: 'access_token' | 'id_token' = 'access_token';
+    let verificationResult: Awaited<ReturnType<typeof verifier.verifyJwt>> | null = null;
+
+    if (accessToken) {
+      try {
+        verificationResult = await verifier.verifyJwt(accessToken);
+        verifiedJwt = accessToken;
+        tokenKind = 'access_token';
+      } catch (accessErr) {
+        // Si el usuario aún no expuso api://<CLIENT_ID>/access_as_user y solicitó solo openid profile email,
+        // el access_token es de Graph y respaldamos con el id_token verificable por JWKS.
+        if (!idToken) {
+          throw accessErr;
+        }
+      }
+    }
+
+    if (!verificationResult && idToken) {
+      verificationResult = await verifier.verifyJwt(idToken);
+      verifiedJwt = idToken;
+      tokenKind = 'id_token';
+    }
+
+    if (!verificationResult || !verifiedJwt) {
+      return res.status(401).json({
+        status: 'error',
+        code: 'UNVERIFIABLE_TOKEN',
+        message: 'Ninguno de los tokens emitidos superó la verificación JWKS.',
+      });
+    }
+
+    const { payload, metadata } = verificationResult;
+    const verifiedUser = buildAuthenticatedUserFromVerifiedToken(payload, metadata);
+
     return res.status(200).json({
       status: 'success',
-      idToken: tokenData.id_token,
-      accessToken: tokenData.access_token,
-      tokenType: tokenData.token_type,
+      jwt: verifiedJwt,
+      tokenKind,
+      accessToken: tokenKind === 'access_token' ? accessToken : undefined,
+      idToken: idToken || undefined,
+      tokenType: tokenData.token_type || 'Bearer',
       expiresIn: tokenData.expires_in,
+      user: {
+        oid: verifiedUser.oid,
+        upn: verifiedUser.upn,
+        name: verifiedUser.name,
+        tenantId: verifiedUser.tenantId,
+        roles: verifiedUser.roles,
+        scopes: verifiedUser.scopes,
+        appRole: verifiedUser.appRole,
+        roleLabel: verifiedUser.roleLabel,
+        permissions: verifiedUser.permissions,
+        permissionFlags: verifiedUser.permissionFlags,
+      },
+      tokenValidation: {
+        alg: metadata.alg,
+        kid: metadata.kid,
+        issuer: metadata.issuer,
+        audience: metadata.audience,
+        expiresAt: new Date(metadata.expiresAt * 1000).toISOString(),
+      },
     });
   } catch (error: unknown) {
     const errMsg = error instanceof Error ? error.message : 'Error desconocido';
     console.error('❌ Error en exchangeEntraAuthCode:', errMsg);
     return res.status(500).json({
       status: 'error',
-      message: 'Fallo interno al procesar el intercambio de código con Microsoft Entra ID.',
+      message: 'Fallo interno al procesar o verificar el intercambio de código con Microsoft Entra ID.',
       technical_reason: errMsg,
     });
   }
@@ -213,8 +368,9 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
  */
 export const scanTenantAndPersist = async (req: Request, res: Response) => {
   try {
-    const adminUpn = req.authUser?.upn || 'admin@entraid.local';
-    const adminName = req.authUser?.name || adminUpn;
+    const actorUpn = req.authUser?.upn || 'usuario@entraid.local';
+    const actorName = req.authUser?.name || actorUpn;
+    const actorAppRole = req.authUser?.appRole || 'Auditor_Lectura';
 
     const scanResult = await EntraGraphService.scanTenantDirectory();
 
@@ -282,13 +438,13 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
       console.warn('⚠️ Error al insertar en sec_score_hist:', dbErr);
     }
 
-    // 5. Registrar evento de escaneo en app_audit_logs
+    // 5. Registrar evento de escaneo en app_audit_logs con el Rol de Aplicación real del JWT
     let insertedAuditLog = null;
     try {
       const auditDetails = {
         httpStatus: 'Completado',
         graphEndpoint: 'GET /users + /authentication/methods (Graph API)',
-        adminName,
+        adminName: actorName,
         totalScanned: scanResult.totalIdentities,
       };
 
@@ -297,8 +453,8 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
          VALUES ($1, $2, $3, $4, $5)
          RETURNING id, adm_usr, usr_role, act_code, tgt_usr, details, created_at`,
         [
-          adminUpn,
-          'Administrador_Global',
+          actorUpn,
+          actorAppRole,
           'TENANT_SCAN',
           `Directorio Entra ID (${scanResult.totalIdentities} usuarios)`,
           JSON.stringify(auditDetails),
@@ -313,8 +469,8 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
             new Date(row.created_at).toISOString().replace('T', ' ').substring(0, 19) +
             ' UTC',
           adm_usr: row.adm_usr,
-          adm_name: adminName,
-          usr_role: 'Administrador_Global',
+          adm_name: actorName,
+          usr_role: actorAppRole,
           act_code: 'TENANT_SCAN',
           actionLabel: ACTION_LABELS.TENANT_SCAN,
           tgt_usr: row.tgt_usr,
@@ -382,7 +538,7 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
 /**
  * POST /api/security/remediate
  * Ejecuta una remediación del MVP (ENFORCE_MFA, REVOKE_SESSION, DISABLE_ACCOUNT)
- * contra Microsoft Graph API, guarda la trazabilidad en `app_audit_logs`
+ * contra Microsoft Graph API, guarda la trazabilidad en `app_audit_logs` con el rol real del JWT
  * y actualiza la evolución en `sec_score_hist`.
  */
 export const executeRemediationAndAudit = async (req: Request, res: Response) => {
@@ -412,8 +568,9 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
       });
     }
 
-    const adminUpn = req.authUser?.upn || 'admin@entraid.local';
-    const adminName = req.authUser?.name || adminUpn;
+    const actorUpn = req.authUser?.upn || 'admin@entraid.local';
+    const actorName = req.authUser?.name || actorUpn;
+    const actorAppRole = req.authUser?.appRole || 'Administrador_Remediacion';
 
     // 1. Ejecutar acción en Microsoft Graph API
     const graphOutcome = await EntraGraphService.executeRemediation(
@@ -421,14 +578,14 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
       actionCode
     );
 
-    // 2. Registrar trazabilidad en PostgreSQL (app_audit_logs)
+    // 2. Registrar trazabilidad en PostgreSQL (app_audit_logs) con el Rol de Aplicación real
     const detailsPayload = {
       ip: ip || req.ip || 'Graph API Direct',
       httpStatus: graphOutcome.httpStatus,
       graphEndpoint: graphOutcome.graphEndpoint,
       executedInGraph: graphOutcome.executedInGraph,
       detailMessage: graphOutcome.detailMessage,
-      adminName,
+      adminName: actorName,
     };
 
     const insertRes = await pool.query(
@@ -436,8 +593,8 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, adm_usr, usr_role, act_code, tgt_usr, details, created_at`,
       [
-        adminUpn,
-        'Administrador_Global',
+        actorUpn,
+        actorAppRole,
         actionCode,
         targetUpnDisplay,
         JSON.stringify(detailsPayload),
@@ -451,8 +608,8 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
         new Date(row.created_at).toISOString().replace('T', ' ').substring(0, 19) +
         ' UTC',
       adm_usr: row.adm_usr,
-      adm_name: adminName,
-      usr_role: 'Administrador_Global',
+      adm_name: actorName,
+      usr_role: actorAppRole,
       act_code: row.act_code,
       actionLabel: ACTION_LABELS[actionCode] || actionCode,
       tgt_usr: row.tgt_usr,

@@ -4,33 +4,86 @@ import {
   exchangeEntraAuthCode,
   getAuditLogsAndScoreHistory,
   getAuthenticatedProfile,
+  getRbacAndJwksMetadata,
+  probeLiveTenantJwks,
   scanTenantAndPersist,
   verifyTenantConnection,
 } from '../controllers/securityController';
+import { authenticateEntraJwt } from '../middlewares/authenticationMiddleware';
 import {
-  authenticateEntraJwt,
-  protectWithEntraAdmin,
-} from '../middlewares/authMiddleware';
+  authorizeRoles,
+  requireAnyAppRole,
+} from '../middlewares/authorizationMiddleware';
+import { authEndpointRateLimiter } from '../middlewares/securityHardeningMiddleware';
 
 const router = Router();
 
-// 1. Perfil y validación de claims del JWT de Entra ID
-router.get('/auth/me', authenticateEntraJwt, getAuthenticatedProfile);
-router.get('/auth/admin-check', ...protectWithEntraAdmin, getAuthenticatedProfile);
+// 0. Metadatos públicos y prueba en vivo de llaves JWKS (?appid=<CLIENT_ID>) contra Microsoft Entra ID
+router.get('/auth/metadata', authEndpointRateLimiter, getRbacAndJwksMetadata);
+router.get('/auth/jwks-probe', authEndpointRateLimiter, probeLiveTenantJwks);
 
-// Intercambio público de Authorization Code por Tokens JWT (vía servidor con Client Secret)
-router.post('/auth/exchange-code', exchangeEntraAuthCode);
+// 1. Intercambio OAuth 2.0 Authorization Code + PKCE por JWT de nuestra API (api://<CLIENT_ID>/access_as_user)
+//    Valida criptográficamente el access_token recibido contra JWKS antes de entregarlo.
+router.post('/auth/exchange-code', authEndpointRateLimiter, exchangeEntraAuthCode);
 
-// 2. Conectividad del Tenant (Requiere rol "Admin" en el JWT)
-router.get('/tenant/test-connection', ...protectWithEntraAdmin, verifyTenantConnection);
+// 2. Validación de sesión JWT (Middleware 1: Autenticación JWKS + Middleware 2: Autorización de App Role)
+router.get(
+  '/auth/me',
+  authEndpointRateLimiter,
+  authenticateEntraJwt,
+  requireAnyAppRole,
+  getAuthenticatedProfile
+);
 
-// 3. Escaneo de Identidades contra Graph API + Persistencia en BD (Requiere rol "Admin")
-router.get('/security/scan', ...protectWithEntraAdmin, scanTenantAndPersist);
+router.get(
+  '/auth/admin-check',
+  authEndpointRateLimiter,
+  authenticateEntraJwt,
+  authorizeRoles('Administrador_Global'),
+  getAuthenticatedProfile
+);
 
-// 4. Ejecución de Remediación MVP (Requerir MFA, Cerrar Sesión, Bloquear Usuario) + Trazabilidad en BD
-router.post('/security/remediate', ...protectWithEntraAdmin, executeRemediationAndAudit);
+// 3. Gestión de Módulos y Conectividad del Tenant (Exclusivo Administrador_Global)
+router.get(
+  '/tenant/test-connection',
+  authenticateEntraJwt,
+  authorizeRoles('Administrador_Global'),
+  verifyTenantConnection
+);
 
-// 5. Consulta de Trazabilidad e Histórico en PostgreSQL
-router.get('/security/audit-logs', ...protectWithEntraAdmin, getAuditLogsAndScoreHistory);
+// 4. Escaneo de Identidades contra Graph API + Persistencia en BD
+//    Permitido para los 3 roles de aplicación (Lectura, Remediación y Global)
+router.get(
+  '/security/scan',
+  authenticateEntraJwt,
+  authorizeRoles(
+    'Auditor_Lectura',
+    'Administrador_Remediacion',
+    'Administrador_Global'
+  ),
+  scanTenantAndPersist
+);
+
+// 5. Ejecución de Remediación Activa (Requerir MFA, Cerrar Sesión, Bloquear Usuario)
+//    Restringido estrictamente a Administrador_Remediacion y Administrador_Global
+router.post(
+  '/security/remediate',
+  authenticateEntraJwt,
+  authorizeRoles('Administrador_Remediacion', 'Administrador_Global'),
+  executeRemediationAndAudit
+);
+
+// 6. Consulta de Trazabilidad e Histórico en PostgreSQL
+//    Permitido para los 3 roles de aplicación
+router.get(
+  '/security/audit-logs',
+  authenticateEntraJwt,
+  authorizeRoles(
+    'Auditor_Lectura',
+    'Administrador_Remediacion',
+    'Administrador_Global'
+  ),
+  getAuditLogsAndScoreHistory
+);
 
 export default router;

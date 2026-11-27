@@ -148,8 +148,16 @@ async function inspectAndVerifyRealJwt(verifier: EntraJwksVerifier, rawJwt: stri
   ];
 
   console.log('\n🛡️  3. SIMULACIÓN EN VIVO CONTRA MIDDLEWARES DE AUTENTICACIÓN + AUTORIZACIÓN:');
+  const routeResults: Array<{
+    endpoint: string;
+    allowed: boolean;
+    statusCode: number;
+    code: string;
+  }> = [];
+
   for (const r of routesToTest) {
     const result = await simulateRouteCheck(r.guards, cleanJwt);
+    routeResults.push({ endpoint: r.endpoint, ...result });
     const badge = result.allowed
       ? `✅ HTTP ${result.statusCode} PERMITIDO`
       : `⛔ HTTP ${result.statusCode} BLOQUEADO (${result.code})`;
@@ -157,7 +165,7 @@ async function inspectAndVerifyRealJwt(verifier: EntraJwksVerifier, rawJwt: stri
   }
   console.log('====================================================================\n');
 
-  return { authUser, metadata };
+  return { authUser, metadata, routeResults };
 }
 
 async function runLiveJwksProbe(verifier: EntraJwksVerifier) {
@@ -179,35 +187,63 @@ async function runInteractiveOAuthLoginTest(verifier: EntraJwksVerifier) {
   const redirectUri = 'http://localhost:3000';
   const requestedScope = `openid profile email api://${summary.clientId}/access_as_user`;
 
-  const { verifier: codeVerifier, challenge, state } = generatePkce();
+  // Mapa de states activos -> codeVerifier para permitir probar múltiples usuarios seguidos
+  const pendingPkceByState = new Map<string, string>();
 
-  const authParams = new URLSearchParams({
-    client_id: summary.clientId,
-    response_type: 'code',
-    redirect_uri: redirectUri,
-    response_mode: 'query',
-    scope: requestedScope,
-    state,
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    prompt: 'select_account',
-  });
+  function createLoginAuthorizeUrl(): string {
+    const { verifier: codeVerifier, challenge, state } = generatePkce();
+    pendingPkceByState.set(state, codeVerifier);
 
-  const authorizeUrl = `https://login.microsoftonline.com/${encodeURIComponent(
-    summary.tenantId
-  )}/oauth2/v2.0/authorize?${authParams.toString()}`;
+    const authParams = new URLSearchParams({
+      client_id: summary.clientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: requestedScope,
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      prompt: 'select_account',
+    });
 
-  await new Promise<void>((resolve, reject) => {
+    return `https://login.microsoftonline.com/${encodeURIComponent(
+      summary.tenantId
+    )}/oauth2/v2.0/authorize?${authParams.toString()}`;
+  }
+
+  await new Promise<void>((_resolve, reject) => {
     const server = http.createServer(async (req, res) => {
       try {
         const reqUrl = new URL(req.url || '/', redirectUri);
+
+        if (reqUrl.pathname === '/login') {
+          const targetAuthUrl = createLoginAuthorizeUrl();
+          res.writeHead(302, { Location: targetAuthUrl });
+          res.end();
+          return;
+        }
+
         const code = reqUrl.searchParams.get('code');
         const returnedState = reqUrl.searchParams.get('state');
         const err = reqUrl.searchParams.get('error');
 
         if (!code && !err) {
-          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Esperando retorno OAuth 2.0 desde Microsoft Entra ID...');
+          const freshUrl = createLoginAuthorizeUrl();
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>Probador JWKS & App Roles - Entra ID</title>
+<style>body{font-family:system-ui,sans-serif;background:#0b0f19;color:#e2e8f0;padding:3rem;max-width:760px;margin:0 auto}
+.card{background:#1e2433;border:1px solid #334155;border-radius:14px;padding:2rem}
+a.btn{display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:0.85rem 1.5rem;border-radius:10px;font-weight:700;margin-top:1rem}
+a.btn:hover{background:#0369a1}code{background:#0f172a;padding:2px 6px;border-radius:4px;color:#38bdf8}</style></head>
+<body>
+  <div class="card">
+    <h2>🔐 Probador E2E de Llaves JWKS (RS256), Emisor, Receptor y App Roles</h2>
+    <p>Haz clic abajo para autenticarte en Microsoft Entra ID con cualquiera de tus usuarios del Tenant (<code>Auditor_Lectura</code>, <code>Administrador_Remediacion</code> o <code>Administrador_Global</code>).</p>
+    <p><b>Scope solicitado:</b> <code>${requestedScope}</code></p>
+    <a class="btn" href="${freshUrl}">Iniciar sesión con Microsoft Entra ID &rarr;</a>
+  </div>
+</body></html>`);
           return;
         }
 
@@ -215,14 +251,19 @@ async function runInteractiveOAuthLoginTest(verifier: EntraJwksVerifier) {
           const desc = reqUrl.searchParams.get('error_description') || err;
           console.error(`\n❌ Entra ID devolvió error OAuth: ${err}\n   ${desc}`);
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(`<h2>Error desde Entra ID: ${err}</h2><pre>${desc}</pre>`);
-          server.close(() => resolve());
+          res.end(`<!doctype html><html lang="es"><body style="font-family:system-ui;background:#0b0f19;color:#f87171;padding:2rem">
+            <h2>❌ Error desde Entra ID: ${err}</h2><pre style="white-space:pre-wrap;color:#e2e8f0">${desc}</pre>
+            <p><a href="/login" style="color:#38bdf8">Reintentar con otro usuario</a></p></body></html>`);
           return;
         }
 
-        if (returnedState !== state) {
-          throw new Error('El parámetro state no coincide (protección anti-CSRF activada).');
+        const codeVerifier = returnedState ? pendingPkceByState.get(returnedState) : undefined;
+        if (!returnedState || !codeVerifier) {
+          throw new Error(
+            'El parámetro state no coincide o ya fue utilizado (protección anti-CSRF activada).'
+          );
         }
+        pendingPkceByState.delete(returnedState);
 
         const tokenEndpoint = `https://login.microsoftonline.com/${encodeURIComponent(
           summary.tenantId
@@ -236,13 +277,16 @@ async function runInteractiveOAuthLoginTest(verifier: EntraJwksVerifier) {
           redirect_uri: redirectUri,
           code_verifier: codeVerifier,
         });
-        if (clientSecret) {
+        if (process.env.AZURE_AUTH_CODE_USE_SECRET === 'true' && clientSecret) {
           body.append('client_secret', clientSecret);
         }
 
         const tokenRes = await fetch(tokenEndpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Origin: redirectUri,
+          },
           body: body.toString(),
         });
 
@@ -250,66 +294,86 @@ async function runInteractiveOAuthLoginTest(verifier: EntraJwksVerifier) {
         if (!tokenRes.ok) {
           console.error('\n❌ Falló el intercambio de token en Entra ID:', tokenJson);
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(`<h2>Fallo intercambiando código</h2><pre>${JSON.stringify(tokenJson, null, 2)}</pre>`);
-          server.close(() => resolve());
+          res.end(`<h2>Fallo intercambiando código</h2><pre>${JSON.stringify(tokenJson, null, 2)}</pre><p><a href="/login">Reintentar</a></p>`);
           return;
         }
 
         const accessToken = String(tokenJson.access_token || '');
         const idToken = String(tokenJson.id_token || '');
         const targetJwt = accessToken || idToken;
+        const tokenKindLabel = accessToken ? 'access_token (API Propia)' : 'id_token (OIDC)';
 
-        console.log(
-          `\n🎟️  Token recibido desde Entra ID (${accessToken ? 'access_token de API' : 'id_token'})`
+        console.log(`\n🎟️  Token recibido desde Entra ID: ${tokenKindLabel}`);
+
+        const { authUser, metadata, routeResults } = await inspectAndVerifyRealJwt(
+          verifier,
+          targetJwt
         );
 
-        const { authUser, metadata } = await inspectAndVerifyRealJwt(verifier, targetJwt);
+        const rowsHtml = routeResults
+          .map(
+            (r) =>
+              `<tr><td style="padding:8px;border-bottom:1px solid #334155;font-family:monospace">${r.endpoint}</td>
+               <td style="padding:8px;border-bottom:1px solid #334155;font-weight:700;color:${
+                 r.allowed ? '#34d399' : '#f87171'
+               }">${r.allowed ? `✓ HTTP 200 PERMITIDO` : `✗ HTTP ${r.statusCode} BLOQUEADO (${r.code})`}</td></tr>`
+          )
+          .join('');
 
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><title>JWT Verificado - Entra ID</title>
-<style>body{font-family:system-ui,sans-serif;background:#0b0f19;color:#e2e8f0;padding:2rem;max-width:860px;margin:0 auto}
+<style>body{font-family:system-ui,sans-serif;background:#0b0f19;color:#e2e8f0;padding:2rem;max-width:900px;margin:0 auto}
 .card{background:#1e2433;border:1px solid #334155;border-radius:12px;padding:1.5rem;margin-bottom:1rem}
-textarea{width:100%;height:130px;background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:8px;padding:0.75rem;font-family:monospace;font-size:12px}
-.ok{color:#34d399;font-weight:700}</style></head>
+textarea{width:100%;height:120px;background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:8px;padding:0.75rem;font-family:monospace;font-size:12px}
+.ok{color:#34d399;font-weight:700}a.btn{display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:0.7rem 1.25rem;border-radius:8px;font-weight:700}</style></head>
 <body>
   <div class="card">
-    <h2 class="ok">✓ JWT de Microsoft Entra ID Verificado por JWKS (RS256)</h2>
-    <p><b>Usuario:</b> ${authUser.name} (${authUser.upn})</p>
-    <p><b>App Role en Tenant:</b> ${authUser.appRole ?? 'SIN ROL ASIGNADO'} | <b>Claim roles:</b> [${authUser.roles.join(', ')}]</p>
-    <p><b>Scopes (scp):</b> [${authUser.scopes.join(', ')}]</p>
-    <p><b>Issuer (iss):</b> ${metadata.issuer}</p>
-    <p><b>Audience (aud):</b> ${metadata.audience} | <b>kid:</b> ${metadata.kid}</p>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
+      <h2 class="ok" style="margin:0">✓ Firma JWKS (RS256), Emisor (iss) y Receptor (aud) Verificados</h2>
+      <a class="btn" href="/login">Probar otro usuario del Tenant &rarr;</a>
+    </div>
+    <p><b>Tipo de Token:</b> ${tokenKindLabel}</p>
+    <p><b>Usuario:</b> ${authUser.name} (<code>${authUser.upn}</code>)</p>
+    <p><b>App Role Resuelto:</b> <b style="color:#38bdf8">${authUser.appRole ?? 'SIN ROL ASIGNADO'}</b> (${authUser.roleLabel}) | <b>Claim roles:</b> <code>[${authUser.roles.join(', ')}]</code></p>
+    <p><b>Scopes (scp):</b> <code>[${authUser.scopes.join(', ')}]</code></p>
+    <p><b>Issuer (iss):</b> <code>${metadata.issuer}</code></p>
+    <p><b>Audience (aud):</b> <code>${metadata.audience}</code> | <b>Key ID (kid):</b> <code>${metadata.kid}</code></p>
   </div>
   <div class="card">
-    <p><b>Bearer Access Token emitido (listo para copiar si deseas probar en UI/Postman):</b></p>
+    <h3 style="margin-top:0">🛡️ Resultado en Middlewares (Autenticación + Autorización RBAC)</h3>
+    <table style="width:100%;border-collapse:collapse;font-size:14px">${rowsHtml}</table>
+  </div>
+  <div class="card">
+    <p style="margin-top:0"><b>Bearer JWT emitido y verificado:</b></p>
     <textarea readonly>${targetJwt}</textarea>
   </div>
 </body></html>`);
-
-        server.close(() => resolve());
       } catch (cbErr) {
         const msg = cbErr instanceof Error ? cbErr.message : String(cbErr);
         console.error('\n❌ Error durante la verificación del token:', msg);
-        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(`Error de verificación JWT: ${msg}`);
-        server.close(() => resolve());
+        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html lang="es"><body style="font-family:system-ui;background:#0b0f19;color:#f87171;padding:2rem">
+          <h2>❌ Rechazo en Verificación Criptográfica JWT</h2><pre style="white-space:pre-wrap;color:#e2e8f0">${msg}</pre>
+          <p><a href="/login" style="color:#38bdf8">Probar nuevamente</a></p></body></html>`);
       }
     });
 
     server.on('error', (err) => {
       reject(
         new Error(
-          `No se pudo abrir http://localhost:3000 para recibir el callback OAuth (¿está corriendo el FrontEnd en el puerto 3000? Si es así, prueba directamente desde http://localhost:3000 o pásale el JWT con --token). Detalle: ${err.message}`
+          `No se pudo abrir http://localhost:3000 (verifique que el puerto 3000 esté libre). Detalle: ${err.message}`
         )
       );
     });
 
     server.listen(3000, () => {
-      console.log('\n🚀 Servidor temporal de prueba OAuth PKCE escuchando en http://localhost:3000');
-      console.log('👉 Abre esta URL en tu navegador e inicia sesión con cualquiera de tus usuarios del Tenant:\n');
-      console.log(authorizeUrl);
-      console.log('\n⏳ Esperando inicio de sesión en Microsoft Entra ID (Ctrl+C para cancelar)...');
+      const initialAuthUrl = createLoginAuthorizeUrl();
+      console.log('\n🚀 Servidor interactivo de verificación OAuth PKCE + JWKS activo en:');
+      console.log('   👉 http://localhost:3000');
+      console.log('\n🔗 O entra directamente al login de Microsoft Entra ID con esta URL:');
+      console.log(`   ${initialAuthUrl}`);
+      console.log('\n⏳ Esperando que inicies sesión con tus usuarios del Tenant...');
     });
   });
 }
@@ -331,7 +395,6 @@ async function main() {
     return;
   }
 
-  // Si se pasó un JWT directo como primer argumento posicional (ej. npm run verify:jwt -- eyJ...)
   const positionalJwt = args.find((a) => a.startsWith('eyJ'));
   if (positionalJwt) {
     await inspectAndVerifyRealJwt(verifier, positionalJwt);

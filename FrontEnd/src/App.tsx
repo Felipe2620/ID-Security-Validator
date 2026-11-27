@@ -734,6 +734,8 @@ export function App() {
                 remediated: true,
                 mfaStatus:
                   item.actionCode === 'ENFORCE_MFA' ? 'Configurado' : item.mfaStatus,
+                riskScore: Math.min(item.riskScore, 18),
+                riskLabel: 'BAJO',
               }
             : item
         )

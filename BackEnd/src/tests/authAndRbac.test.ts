@@ -14,6 +14,7 @@ import {
   createSlidingWindowRateLimiter,
   enforceCsrfAndJsonHeaders,
 } from '../middlewares/securityHardeningMiddleware';
+import { calculateIdentityRiskProfile } from '../services/entraGraphService';
 
 const TEST_TENANT_ID = '4c87468f-a072-4e8e-a8ad-f04e3884f1cd';
 const TEST_CLIENT_ID = '81ebbc47-1df7-47b4-9368-21d7e8626dd7';
@@ -472,5 +473,89 @@ test('Suite JWKS (RS256, iss, aud) + Separación Autenticación y Autorización 
     limiter(makeReq(), third.res, () => passed++);
     assert.equal(third.state.status, 429);
     assert.ok(Number(third.state.headers['Retry-After']) >= 1);
+  });
+
+  await t.test('14. Motor de Risk Score 0-100 pondera MFA, privilegios RBAC, sesiones signInSessionsValidFromDateTime e identidades Guest', () => {
+    // 1. Perfil privilegiado con App Role asignado y sin MFA -> Riesgo ALTO (critical -> REVOKE_SESSION)
+    const criticalPriv = calculateIdentityRiskProfile({
+      accountEnabled: true,
+      isGuest: false,
+      isPrivileged: true,
+      hasValidatorAppRole: true,
+      hasCustomAppRoles: true,
+      assignedAppsCount: 2,
+      hasStrongMfa: false,
+      hasPhishingResistantMfa: false,
+      onlyWeakSmsMfa: false,
+      strongMethodsCount: 0,
+      sessionWindowAgeDays: 35,
+      passwordAgeDays: 35,
+      disablePasswordExpiration: false,
+    });
+    assert.ok(criticalPriv.riskScore >= 85);
+    assert.equal(criticalPriv.riskLabel, 'ALTO');
+    assert.equal(criticalPriv.riskType, 'critical');
+    assert.equal(criticalPriv.actionCode, 'REVOKE_SESSION');
+
+    // 2. Identidad Externa B2B (#EXT#) sin MFA y sesión > 60 días -> Riesgo ALTO (inactive -> DISABLE_ACCOUNT)
+    const staleGuest = calculateIdentityRiskProfile({
+      accountEnabled: true,
+      isGuest: true,
+      isPrivileged: false,
+      hasValidatorAppRole: false,
+      hasCustomAppRoles: true,
+      assignedAppsCount: 2,
+      hasStrongMfa: false,
+      hasPhishingResistantMfa: false,
+      onlyWeakSmsMfa: false,
+      strongMethodsCount: 0,
+      sessionWindowAgeDays: 87,
+      passwordAgeDays: 87,
+      disablePasswordExpiration: false,
+    });
+    assert.ok(staleGuest.riskScore >= 85);
+    assert.equal(staleGuest.riskLabel, 'ALTO');
+    assert.equal(staleGuest.riskType, 'inactive');
+    assert.equal(staleGuest.actionCode, 'DISABLE_ACCOUNT');
+
+    // 3. Usuario estándar activo sin MFA y sesión reciente -> Riesgo MEDIO (mfa -> ENFORCE_MFA)
+    const standardNoMfa = calculateIdentityRiskProfile({
+      accountEnabled: true,
+      isGuest: false,
+      isPrivileged: false,
+      hasValidatorAppRole: false,
+      hasCustomAppRoles: false,
+      assignedAppsCount: 0,
+      hasStrongMfa: false,
+      hasPhishingResistantMfa: false,
+      onlyWeakSmsMfa: false,
+      strongMethodsCount: 0,
+      sessionWindowAgeDays: 5,
+      passwordAgeDays: 5,
+      disablePasswordExpiration: false,
+    });
+    assert.equal(standardNoMfa.riskScore, 55);
+    assert.equal(standardNoMfa.riskLabel, 'MEDIO');
+    assert.equal(standardNoMfa.riskType, 'mfa');
+    assert.equal(standardNoMfa.actionCode, 'ENFORCE_MFA');
+
+    // 4. Administrador Global protegido con llave FIDO2 Passkey resistente a phishing -> Riesgo BAJO
+    const fidoAdmin = calculateIdentityRiskProfile({
+      accountEnabled: true,
+      isGuest: false,
+      isPrivileged: true,
+      hasValidatorAppRole: true,
+      hasCustomAppRoles: true,
+      assignedAppsCount: 2,
+      hasStrongMfa: true,
+      hasPhishingResistantMfa: true,
+      onlyWeakSmsMfa: false,
+      strongMethodsCount: 2,
+      sessionWindowAgeDays: 9,
+      passwordAgeDays: 32,
+      disablePasswordExpiration: false,
+    });
+    assert.ok(fidoAdmin.riskScore < 25);
+    assert.equal(fidoAdmin.riskLabel, 'BAJO');
   });
 });

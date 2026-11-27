@@ -34,6 +34,18 @@ export interface ScannedIdentityItem {
     status: 'Exitoso' | 'Denegado' | 'Sospechoso';
     time: string;
   }>;
+  /** Metadatos reales de telemetría de Graph API para reconciliación y trazabilidad */
+  telemetryMeta?: {
+    accountEnabled: boolean;
+    isGuest: boolean;
+    isPrivileged: boolean;
+    hasStrongMfa: boolean;
+    hasPhishingResistantMfa: boolean;
+    sessionValidFromIso: string | null;
+    sessionWindowAgeDays: number;
+    passwordAgeDays: number;
+    assignedEnterpriseApps: string[];
+  };
 }
 
 interface GraphUserRaw {
@@ -46,6 +58,9 @@ interface GraphUserRaw {
   accountEnabled?: boolean;
   createdDateTime?: string;
   userType?: string;
+  signInSessionsValidFromDateTime?: string;
+  lastPasswordChangeDateTime?: string;
+  passwordPolicies?: string | null;
 }
 
 interface GraphAuthMethodRaw {
@@ -53,22 +68,44 @@ interface GraphAuthMethodRaw {
   '@odata.type'?: string;
 }
 
-interface UserAuthMethodsEvaluation {
-  hasStrongMfa: boolean;
-  methodNames: string[];
-  strongMethodNames: string[];
+interface GraphAppRoleAssignmentRaw {
+  id?: string;
+  appRoleId?: string;
+  resourceDisplayName?: string;
+  resourceId?: string;
+  createdDateTime?: string;
 }
 
-const STRONG_MFA_ODATA_TYPES: Record<string, string> = {
-  '#microsoft.graph.microsoftAuthenticatorAuthenticationMethod':
-    'Microsoft Authenticator',
-  '#microsoft.graph.phoneAuthenticationMethod': 'Teléfono SMS/Voz',
+export interface UserAuthMethodsEvaluation {
+  hasStrongMfa: boolean;
+  hasPhishingResistantMfa: boolean;
+  onlyWeakSmsMfa: boolean;
+  methodNames: string[];
+  strongMethodNames: string[];
+  phishingResistantNames: string[];
+}
+
+export interface UserAppRolesEvaluation {
+  hasCustomAppRoles: boolean;
+  hasValidatorAppRole: boolean;
+  validatorRoleName: string | null;
+  assignedAppsSummary: string[];
+}
+
+const PHISHING_RESISTANT_MFA_TYPES: Record<string, string> = {
   '#microsoft.graph.fido2AuthenticationMethod': 'Llave FIDO2 / Passkey',
-  '#microsoft.graph.softwareOathAuthenticationMethod': 'Token OATH (TOTP)',
   '#microsoft.graph.windowsHelloForBusinessAuthenticationMethod':
     'Windows Hello for Business',
+};
+
+const STRONG_MFA_ODATA_TYPES: Record<string, string> = {
+  ...PHISHING_RESISTANT_MFA_TYPES,
+  '#microsoft.graph.microsoftAuthenticatorAuthenticationMethod':
+    'Microsoft Authenticator',
+  '#microsoft.graph.softwareOathAuthenticationMethod': 'Token OATH (TOTP)',
   '#microsoft.graph.temporaryAccessPassAuthenticationMethod':
     'Temporary Access Pass (TAP)',
+  '#microsoft.graph.phoneAuthenticationMethod': 'Teléfono SMS/Voz',
 };
 
 const OTHER_AUTH_ODATA_TYPES: Record<string, string> = {
@@ -76,21 +113,22 @@ const OTHER_AUTH_ODATA_TYPES: Record<string, string> = {
   '#microsoft.graph.emailAuthenticationMethod': 'Correo SSPR',
 };
 
+const ZERO_GUID = '00000000-0000-0000-0000-000000000000';
+
+// Mapeo de GUIDs de App Roles conocidos en el App Registration del Tenant + heurística por recurso
+const KNOWN_VALIDATOR_ROLE_GUIDS: Record<string, string> = {
+  '5dd7e208-a792-41d3-8550-61bab4bb425b': 'Administrador_Global',
+  'f2fa2d0e-ebbd-4b34-ba43-b874bab33af7': 'Rol Asignado (ID-Security-Validator)',
+  '3c9c3699-b4e2-4ee7-82f6-597c6464d821': 'Rol Asignado (ID-Security-Validator)',
+};
+
 function normalizeDepartment(
   rawDept: string | undefined,
-  jobTitle: string | undefined
+  jobTitle: string | undefined,
+  isPrivileged: boolean,
+  isGuest: boolean
 ): ScannedIdentityItem['department'] {
   const combined = `${rawDept || ''} ${jobTitle || ''}`.toLowerCase();
-  if (
-    combined.includes('ti') ||
-    combined.includes('it') ||
-    combined.includes('infra') ||
-    combined.includes('sistem') ||
-    combined.includes('sec') ||
-    combined.includes('admin')
-  ) {
-    return 'Infraestructura TI';
-  }
   if (combined.includes('conta') || combined.includes('audit')) {
     return 'Contabilidad';
   }
@@ -105,6 +143,20 @@ function normalizeDepartment(
   ) {
     return 'Recursos Humanos';
   }
+  if (
+    isPrivileged ||
+    combined.includes('ti') ||
+    combined.includes('it') ||
+    combined.includes('infra') ||
+    combined.includes('sistem') ||
+    combined.includes('sec') ||
+    combined.includes('admin')
+  ) {
+    return 'Infraestructura TI';
+  }
+  if (isGuest) {
+    return 'Contabilidad';
+  }
   return 'Infraestructura TI';
 }
 
@@ -116,7 +168,15 @@ function getInitials(displayName: string): string {
   return displayName.slice(0, 2).toUpperCase() || 'ID';
 }
 
-function isPrivilegedProfile(user: GraphUserRaw): boolean {
+function computeDaysSinceIso(isoDateString?: string | null): number {
+  if (!isoDateString) return 0;
+  const parsedMs = Date.parse(isoDateString);
+  if (Number.isNaN(parsedMs)) return 0;
+  const diffMs = Math.max(0, Date.now() - parsedMs);
+  return Math.floor(diffMs / (1000 * 60 * 60 * 24));
+}
+
+function hasPrivilegedNamingOrTitle(user: GraphUserRaw): boolean {
   const text = `${user.displayName || ''} ${user.userPrincipalName || ''} ${
     user.jobTitle || ''
   } ${user.department || ''}`.toLowerCase();
@@ -126,8 +186,202 @@ function isPrivilegedProfile(user: GraphUserRaw): boolean {
     text.includes('seguridad') ||
     text.includes('security') ||
     text.includes('director') ||
+    text.includes('iac') ||
     text.includes('infraestructura')
   );
+}
+
+export interface RiskScoringInput {
+  accountEnabled: boolean;
+  isGuest: boolean;
+  isPrivileged: boolean;
+  hasValidatorAppRole: boolean;
+  hasCustomAppRoles: boolean;
+  assignedAppsCount: number;
+  hasStrongMfa: boolean;
+  hasPhishingResistantMfa: boolean;
+  onlyWeakSmsMfa: boolean;
+  strongMethodsCount: number;
+  sessionWindowAgeDays: number;
+  passwordAgeDays: number;
+  disablePasswordExpiration: boolean;
+}
+
+export interface RiskScoringOutput {
+  riskScore: number;
+  riskLabel: 'ALTO' | 'MEDIO' | 'BAJO';
+  riskType: 'critical' | 'mfa' | 'inactive';
+  actionCode: RemediationActionCode;
+  actionText: string;
+  actionIcon: string;
+  breakdownFactors: string[];
+}
+
+/**
+ * Motor Algorítmico de Cálculo de Riesgo de Identidad (0 - 100 pts) basado en 4 dimensiones reales:
+ * 1. Fortaleza de Autenticación Multi-Factor (0 - 45 pts)
+ * 2. Exposición de Privilegios y Roles de Aplicación en el Tenant (0 - 30 pts)
+ * 3. Higiene de Sesiones (`signInSessionsValidFromDateTime`) y Contraseñas (`lastPasswordChangeDateTime`) (0 - 15 pts)
+ * 4. Ciclo de Vida y Tipo de Identidad (`Guest`/`#EXT#`, `accountEnabled`) (0 - 15 pts)
+ */
+export function calculateIdentityRiskProfile(
+  input: RiskScoringInput
+): RiskScoringOutput {
+  const factors: string[] = [];
+
+  // Caso especial: Cuenta ya deshabilitada en Microsoft Entra ID (accountEnabled: false)
+  if (!input.accountEnabled) {
+    const residualScore = input.hasStrongMfa ? 10 : 18;
+    factors.push('Inicio de sesión bloqueado en Entra ID (accountEnabled: false)');
+    return {
+      riskScore: residualScore,
+      riskLabel: 'BAJO',
+      riskType: 'inactive',
+      actionCode: 'DISABLE_ACCOUNT',
+      actionText: 'Bloquear Usuario',
+      actionIcon: 'ph-user-minus',
+      breakdownFactors: factors,
+    };
+  }
+
+  let score = 10; // Línea base de identidad activa en directorio cloud
+
+  // Dimensión 1: Fortaleza MFA (0 - 45 pts)
+  if (!input.hasStrongMfa) {
+    score += 45;
+    factors.push('+45 pts: Sin segundo factor (MFA) fuerte registrado');
+  } else if (input.onlyWeakSmsMfa) {
+    score += 18;
+    factors.push('+18 pts: MFA basado únicamente en SMS/Voz (vulnerable a SIM swapping)');
+  } else if (!input.hasPhishingResistantMfa) {
+    score += 7;
+    factors.push('+7 pts: MFA estándar activo (sin llave FIDO2 / Passkey resistente a phishing)');
+  } else {
+    score = Math.max(5, score - 4);
+    factors.push('-4 pts: Protección MFA resistente a phishing activa (FIDO2 / Windows Hello)');
+  }
+
+  // Dimensión 2: Exposición de Privilegios y App Roles en el Tenant (0 - 30 pts)
+  if (input.isPrivileged || input.hasValidatorAppRole) {
+    if (!input.hasStrongMfa) {
+      score += 28;
+      factors.push(
+        '+28 pts: Perfil privilegiado / Rol RBAC asignado operando sin MFA (Exposición Crítica)'
+      );
+    } else {
+      score += 6;
+      factors.push('+6 pts: Superficie de impacto elevada por rol privilegiado activo');
+    }
+  } else if (input.hasCustomAppRoles) {
+    score += !input.hasStrongMfa ? 12 : 3;
+    factors.push(
+      `+${!input.hasStrongMfa ? 12 : 3} pts: Asignación activa de roles en aplicaciones empresariales (${input.assignedAppsCount})`
+    );
+  }
+
+  // Dimensión 3: Antigüedad de Ventana de Sesión y Rotación de Credenciales (0 - 15 pts)
+  if (input.sessionWindowAgeDays >= 60) {
+    score += 12;
+    factors.push(
+      `+12 pts: Ventana de tokens de sesión sin revocación por ${input.sessionWindowAgeDays} días (>= 60d)`
+    );
+  } else if (input.sessionWindowAgeDays >= 30) {
+    score += 7;
+    factors.push(
+      `+7 pts: Tokens de sesión activos por ${input.sessionWindowAgeDays} días (>= 30d)`
+    );
+  } else if (input.sessionWindowAgeDays >= 14) {
+    score += 3;
+    factors.push(
+      `+3 pts: Ventana de sesión de ${input.sessionWindowAgeDays} días`
+    );
+  }
+
+  if (input.passwordAgeDays >= 45 && !input.hasPhishingResistantMfa) {
+    score += 4;
+    factors.push(
+      `+4 pts: Contraseña sin rotación desde hace ${input.passwordAgeDays} días`
+    );
+  }
+
+  if (input.disablePasswordExpiration) {
+    score += 4;
+    factors.push('+4 pts: Política DisablePasswordExpiration activa');
+  }
+
+  // Dimensión 4: Identidad Externa / Guest B2B (0 - 15 pts)
+  if (input.isGuest) {
+    if (!input.hasStrongMfa) {
+      score += 15;
+      factors.push('+15 pts: Cuenta externa B2B (#EXT# / Guest) sin verificación MFA');
+    } else {
+      score += 5;
+      factors.push('+5 pts: Identidad externa B2B federada');
+    }
+  }
+
+  const finalScore = Math.max(8, Math.min(99, Math.round(score)));
+  const riskLabel: 'ALTO' | 'MEDIO' | 'BAJO' =
+    finalScore >= 75 ? 'ALTO' : finalScore >= 45 ? 'MEDIO' : 'BAJO';
+
+  // Clasificación táctica de categoría de riesgo y acción de remediación recomendada
+  // 1. Cuentas externas sin MFA o cuentas sin MFA con inactividad/sesión estancada >= 60 días -> DISABLE_ACCOUNT
+  if (
+    (input.isGuest && !input.hasStrongMfa) ||
+    (!input.hasStrongMfa && input.sessionWindowAgeDays >= 60)
+  ) {
+    return {
+      riskScore: finalScore,
+      riskLabel,
+      riskType: 'inactive',
+      actionCode: 'DISABLE_ACCOUNT',
+      actionText: 'Bloquear Usuario',
+      actionIcon: 'ph-user-minus',
+      breakdownFactors: factors,
+    };
+  }
+
+  // 2. Cuentas privilegiadas/RBAC sin MFA con ventana de sesión prolongada (>= 21 días sin revocación) -> REVOKE_SESSION
+  if (
+    !input.hasStrongMfa &&
+    (input.isPrivileged || input.hasValidatorAppRole || input.hasCustomAppRoles) &&
+    input.sessionWindowAgeDays >= 21
+  ) {
+    return {
+      riskScore: finalScore,
+      riskLabel,
+      riskType: 'critical',
+      actionCode: 'REVOKE_SESSION',
+      actionText: 'Cerrar Sesión',
+      actionIcon: 'ph-prohibit',
+      breakdownFactors: factors,
+    };
+  }
+
+  // 3. Usuarios activos sin MFA (incluyendo operadores recién creados pendientes de enrolar MFA) -> ENFORCE_MFA
+  if (!input.hasStrongMfa) {
+    return {
+      riskScore: finalScore,
+      riskLabel,
+      riskType: 'mfa',
+      actionCode: 'ENFORCE_MFA',
+      actionText: 'Requerir MFA',
+      actionIcon: 'ph-lock-key',
+      breakdownFactors: factors,
+    };
+  }
+
+  // 4. Usuarios CON MFA configurado pero con ventana de sesión antigua (>= 60 días, ej. cuentas admin/IaC)
+  //    o postura saludable verificada
+  return {
+    riskScore: finalScore,
+    riskLabel,
+    riskType: 'critical',
+    actionCode: 'REVOKE_SESSION',
+    actionText: 'Cerrar Sesión',
+    actionIcon: 'ph-prohibit',
+    breakdownFactors: factors,
+  };
 }
 
 export class EntraGraphService {
@@ -166,13 +420,23 @@ export class EntraGraphService {
 
       const methodNames: string[] = [];
       const strongMethodNames: string[] = [];
+      const phishingResistantNames: string[] = [];
+      let hasPhoneMethod = false;
 
       for (const m of methods) {
         const odataType = m['@odata.type'] || '';
-        if (STRONG_MFA_ODATA_TYPES[odataType]) {
+        if (PHISHING_RESISTANT_MFA_TYPES[odataType]) {
+          const label = PHISHING_RESISTANT_MFA_TYPES[odataType];
+          methodNames.push(label);
+          strongMethodNames.push(label);
+          phishingResistantNames.push(label);
+        } else if (STRONG_MFA_ODATA_TYPES[odataType]) {
           const label = STRONG_MFA_ODATA_TYPES[odataType];
           methodNames.push(label);
           strongMethodNames.push(label);
+          if (odataType === '#microsoft.graph.phoneAuthenticationMethod') {
+            hasPhoneMethod = true;
+          }
         } else if (OTHER_AUTH_ODATA_TYPES[odataType]) {
           methodNames.push(OTHER_AUTH_ODATA_TYPES[odataType]);
         } else if (odataType) {
@@ -181,10 +445,18 @@ export class EntraGraphService {
         }
       }
 
+      const hasStrongMfa = strongMethodNames.length > 0;
+      const hasPhishingResistantMfa = phishingResistantNames.length > 0;
+      const onlyWeakSmsMfa =
+        hasStrongMfa && strongMethodNames.length === 1 && hasPhoneMethod;
+
       return {
-        hasStrongMfa: strongMethodNames.length > 0,
+        hasStrongMfa,
+        hasPhishingResistantMfa,
+        onlyWeakSmsMfa,
         methodNames: methodNames.length > 0 ? methodNames : ['Contraseña'],
         strongMethodNames,
+        phishingResistantNames,
       };
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'No disponible';
@@ -193,26 +465,90 @@ export class EntraGraphService {
       );
       return {
         hasStrongMfa: false,
+        hasPhishingResistantMfa: false,
+        onlyWeakSmsMfa: false,
         methodNames: ['Contraseña (Sin métodos MFA registrados)'],
         strongMethodNames: [],
+        phishingResistantNames: [],
       };
     }
   }
 
   /**
-   * Escanea las identidades reales del Tenant mediante:
-   * 1. GET /users
-   * 2. GET /users/{id}/authentication/methods (UserAuthenticationMethod.Read.All)
-   * Clasifica el nivel de riesgo real y asigna las 3 remediaciones del MVP:
-   * - ENFORCE_MFA (Requerir MFA)
-   * - REVOKE_SESSION (Cerrar Sesión)
-   * - DISABLE_ACCOUNT (Bloquear Usuario)
+   * Consulta las asignaciones reales de Roles de Aplicación (Enterprise Applications)
+   * del usuario en el Tenant de Entra ID mediante:
+   * GET /users/{id}/appRoleAssignments
+   */
+  private static async getUserAppRoleAssignments(
+    userId: string
+  ): Promise<UserAppRolesEvaluation> {
+    try {
+      const response = await graphClient
+        .api(`/users/${encodeURIComponent(userId)}/appRoleAssignments`)
+        .get();
+
+      const assignments: GraphAppRoleAssignmentRaw[] = Array.isArray(response?.value)
+        ? response.value
+        : [];
+
+      let hasCustomAppRoles = false;
+      let hasValidatorAppRole = false;
+      let validatorRoleName: string | null = null;
+      const appSummaries = new Set<string>();
+
+      for (const a of assignments) {
+        const resName = (a.resourceDisplayName || 'App Empresarial').trim();
+        const roleId = (a.appRoleId || ZERO_GUID).trim().toLowerCase();
+        const isNonDefaultRole = roleId !== ZERO_GUID;
+
+        if (isNonDefaultRole) {
+          hasCustomAppRoles = true;
+        }
+
+        const isValidatorApp =
+          resName.toLowerCase().includes('security-validator') ||
+          resName.toLowerCase().includes('validator');
+
+        if (isValidatorApp && isNonDefaultRole) {
+          hasValidatorAppRole = true;
+          validatorRoleName =
+            KNOWN_VALIDATOR_ROLE_GUIDS[roleId] || 'Rol RBAC Asignado';
+          appSummaries.add(`${resName} (${validatorRoleName})`);
+        } else if (isNonDefaultRole) {
+          appSummaries.add(`${resName} (App Role)`);
+        } else {
+          appSummaries.add(`${resName} (Acceso)`);
+        }
+      }
+
+      return {
+        hasCustomAppRoles,
+        hasValidatorAppRole,
+        validatorRoleName,
+        assignedAppsSummary: Array.from(appSummaries),
+      };
+    } catch {
+      return {
+        hasCustomAppRoles: false,
+        hasValidatorAppRole: false,
+        validatorRoleName: null,
+        assignedAppsSummary: [],
+      };
+    }
+  }
+
+  /**
+   * Escanea en profundidad las identidades reales del Tenant mediante:
+   * 1. GET /users (incluyendo `signInSessionsValidFromDateTime`, `lastPasswordChangeDateTime`, `passwordPolicies`)
+   * 2. GET /users/{id}/authentication/methods
+   * 3. GET /users/{id}/appRoleAssignments
+   * Evalúa el puntaje de riesgo algorítmico (0-100) y diagnostica cada hallazgo con telemetría real.
    */
   static async scanTenantDirectory() {
     const usersResponse = await graphClient
       .api('/users')
       .select(
-        'id,displayName,userPrincipalName,mail,department,jobTitle,accountEnabled,createdDateTime,userType'
+        'id,displayName,userPrincipalName,mail,department,jobTitle,accountEnabled,createdDateTime,userType,signInSessionsValidFromDateTime,lastPasswordChangeDateTime,passwordPolicies'
       )
       .top(100)
       .get();
@@ -221,12 +557,19 @@ export class EntraGraphService {
       ? usersResponse.value
       : [];
 
-    // Consultamos en paralelo los métodos reales de autenticación de cada usuario en Entra ID
+    // Consultamos en paralelo métodos MFA y asignaciones reales de App Roles por cada identidad
     const evaluations = await Promise.all(
-      graphUsers.map(async (u) => ({
-        user: u,
-        authEval: await EntraGraphService.getUserAuthenticationMethods(u.id),
-      }))
+      graphUsers.map(async (u) => {
+        const [authEval, appRolesEval] = await Promise.all([
+          EntraGraphService.getUserAuthenticationMethods(u.id),
+          EntraGraphService.getUserAppRoleAssignments(u.id),
+        ]);
+        return {
+          user: u,
+          authEval,
+          appRolesEval,
+        };
+      })
     );
 
     let sinMfaCount = 0;
@@ -234,32 +577,93 @@ export class EntraGraphService {
     let inactiveAccountsCount = 0;
 
     const identities: ScannedIdentityItem[] = evaluations.map(
-      ({ user: u, authEval }, idx) => {
+      ({ user: u, authEval, appRolesEval }, idx) => {
         const name = u.displayName || u.userPrincipalName || `Usuario ${idx + 1}`;
         const email =
           u.userPrincipalName || u.mail || `usuario${idx + 1}@tenant.onmicrosoft.com`;
         const tenantDomain = email.includes('@') ? email.split('@')[1] : 'Entra ID';
-        const department = normalizeDepartment(u.department, u.jobTitle);
         const isAccountDisabled = u.accountEnabled === false;
         const isGuest = u.userType === 'Guest' || email.includes('#EXT#');
-        const isPrivileged = isPrivilegedProfile(u);
+        const isPrivileged =
+          hasPrivilegedNamingOrTitle(u) || appRolesEval.hasValidatorAppRole;
+
+        const department = normalizeDepartment(
+          u.department,
+          u.jobTitle,
+          isPrivileged,
+          isGuest
+        );
+
         const createdDate = u.createdDateTime
           ? u.createdDateTime.substring(0, 10)
           : 'Registrado en Entra ID';
+        const sessionValidFromDate = u.signInSessionsValidFromDateTime
+          ? u.signInSessionsValidFromDateTime.substring(0, 10)
+          : createdDate;
+        const pwdChangeDate = u.lastPasswordChangeDateTime
+          ? u.lastPasswordChangeDateTime.substring(0, 10)
+          : createdDate;
 
-        const { hasStrongMfa, methodNames, strongMethodNames } = authEval;
+        const sessionWindowAgeDays = computeDaysSinceIso(
+          u.signInSessionsValidFromDateTime || u.createdDateTime
+        );
+        const passwordAgeDays = computeDaysSinceIso(
+          u.lastPasswordChangeDateTime || u.createdDateTime
+        );
+        const disablePasswordExpiration =
+          typeof u.passwordPolicies === 'string' &&
+          u.passwordPolicies.toLowerCase().includes('disablepasswordexpiration');
+
+        const {
+          hasStrongMfa,
+          hasPhishingResistantMfa,
+          onlyWeakSmsMfa,
+          methodNames,
+          strongMethodNames,
+        } = authEval;
+
         const mfaStatus: 'Configurado' | 'Pendiente' = hasStrongMfa
           ? 'Configurado'
           : 'Pendiente';
 
+        const riskEval = calculateIdentityRiskProfile({
+          accountEnabled: !isAccountDisabled,
+          isGuest,
+          isPrivileged,
+          hasValidatorAppRole: appRolesEval.hasValidatorAppRole,
+          hasCustomAppRoles: appRolesEval.hasCustomAppRoles,
+          assignedAppsCount: appRolesEval.assignedAppsSummary.length,
+          hasStrongMfa,
+          hasPhishingResistantMfa,
+          onlyWeakSmsMfa,
+          strongMethodsCount: strongMethodNames.length,
+          sessionWindowAgeDays,
+          passwordAgeDays,
+          disablePasswordExpiration,
+        });
+
+        const isHealthyProtected =
+          !isAccountDisabled && hasStrongMfa && riskEval.riskScore < 45;
+
         if (!hasStrongMfa && !isAccountDisabled) {
           sinMfaCount++;
         }
+        if (riskEval.riskType === 'critical' && !isHealthyProtected && !isAccountDisabled) {
+          riskSessionsCount++;
+        }
+        if (riskEval.riskType === 'inactive' && !isAccountDisabled) {
+          inactiveAccountsCount++;
+        }
+
+        const appsLabel =
+          appRolesEval.assignedAppsSummary.length > 0
+            ? appRolesEval.assignedAppsSummary.join(', ')
+            : 'Sin roles de aplicación asignados';
 
         const realTelemetryHistory: ScannedIdentityItem['ipHistory'] = [
           {
             ip: `Estado: ${isAccountDisabled ? 'Bloqueado' : 'Habilitado'}`,
-            loc: `Dominio: ${tenantDomain} (${u.userType || 'Member'})`,
+            loc: `Tipo: ${isGuest ? 'Guest / Externo (#EXT#)' : u.userType || 'Member'} · ${tenantDomain}`,
             status: isAccountDisabled
               ? 'Denegado'
               : hasStrongMfa
@@ -270,146 +674,131 @@ export class EntraGraphService {
           {
             ip: `Factores (${methodNames.length})`,
             loc: methodNames.join(', '),
-            status: hasStrongMfa ? 'Exitoso' : 'Sospechoso',
-            time: 'Graph Auth Methods',
+            status: hasPhishingResistantMfa
+              ? 'Exitoso'
+              : hasStrongMfa
+              ? 'Exitoso'
+              : 'Sospechoso',
+            time: hasPhishingResistantMfa ? 'FIDO2 / Passkey' : 'Graph Auth Methods',
+          },
+          {
+            ip: `Sesión (${sessionWindowAgeDays}d)`,
+            loc: `Tokens válidos desde ${sessionValidFromDate} · Clave: ${pwdChangeDate} (${passwordAgeDays}d)`,
+            status:
+              sessionWindowAgeDays >= 60
+                ? 'Sospechoso'
+                : sessionWindowAgeDays >= 30 && !hasStrongMfa
+                ? 'Sospechoso'
+                : 'Exitoso',
+            time: 'Higiene Sesión/Clave',
+          },
+          {
+            ip: `App Roles (${appRolesEval.assignedAppsSummary.length})`,
+            loc: appsLabel,
+            status:
+              appRolesEval.hasValidatorAppRole && !hasStrongMfa
+                ? 'Sospechoso'
+                : 'Exitoso',
+            time: 'Graph AppAssignments',
           },
         ];
 
-        // 1. Cuenta bloqueada en Entra ID o cuenta externa/invitada sin segundo factor -> DISABLE_ACCOUNT (Bloquear Usuario)
-        if (isAccountDisabled || (isGuest && !hasStrongMfa)) {
-          if (!isAccountDisabled) {
-            inactiveAccountsCount++;
-          }
-          return {
-            id: u.id,
-            name,
-            email,
-            initials: getInitials(name),
-            department,
-            mfaStatus,
-            riskType: 'inactive',
-            riskScore: isAccountDisabled ? 20 : 82,
-            riskLabel: isAccountDisabled ? 'BAJO' : 'ALTO',
-            lastAccess: isAccountDisabled
-              ? `Cuenta deshabilitada en Entra ID (Métodos: ${methodNames.join(', ')})`
-              : `Cuenta Externa/Guest sin MFA (${methodNames.join(', ')})`,
-            actionCode: 'DISABLE_ACCOUNT',
-            actionText: 'Bloquear Usuario',
-            actionIcon: 'ph-user-minus',
-            graphEndpoint: `PATCH /users/${u.id} { accountEnabled: false }`,
-            remediated: isAccountDisabled,
-            riskReason: isAccountDisabled
-              ? 'El inicio de sesión de esta cuenta ya se encuentra deshabilitado (accountEnabled: false) en Microsoft Entra ID.'
-              : 'Identidad externa o sin actividad verificada que carece de segundo factor (MFA) en el directorio.',
-            aiDiagnosis: isAccountDisabled
-              ? 'Cuenta mitigada en el directorio de Entra ID con inicio de sesión bloqueado.'
-              : `Datos obtenidos de Graph API (/users/${u.id}/authentication/methods): Solo registra [${methodNames.join(
-                  ', '
-                )}]. Se recomienda bloquear el acceso hasta validar identidad.`,
-            aiActionPlan: [
-              'Ejecutar PATCH /users/{id} con { accountEnabled: false } en Microsoft Graph API.',
-              'Auditar el bloqueo en la tabla app_audit_logs de PostgreSQL.',
-            ],
-            ipHistory: realTelemetryHistory,
-          };
+        const graphEndpoint =
+          riskEval.actionCode === 'DISABLE_ACCOUNT'
+            ? `PATCH /users/${u.id} { accountEnabled: false }`
+            : riskEval.actionCode === 'ENFORCE_MFA'
+            ? `POST /users/${u.id}/revokeSignInSessions (Enforce MFA)`
+            : `POST /users/${u.id}/revokeSignInSessions`;
+
+        let lastAccessSummary = '';
+        let riskReason = '';
+        let aiDiagnosis = '';
+        let aiActionPlan: string[] = [];
+
+        if (isAccountDisabled) {
+          lastAccessSummary = `Cuenta deshabilitada en Entra ID (Métodos: ${methodNames.join(', ')})`;
+          riskReason =
+            'El inicio de sesión de esta identidad ya se encuentra bloqueado (accountEnabled: false) en Microsoft Entra ID.';
+          aiDiagnosis = `Postura verificada en Graph API. Factores: [${riskEval.breakdownFactors.join(' | ')}].`;
+          aiActionPlan = [
+            'Mantener cuenta deshabilitada mientras no exista solicitud formal de reactivación.',
+            'Auditar periódicamente cambios de estado en app_audit_logs.',
+          ];
+        } else if (riskEval.riskType === 'inactive') {
+          lastAccessSummary = isGuest
+            ? `Identidad Externa B2B sin MFA · Sesión de ${sessionWindowAgeDays} días`
+            : `Ventana de sesión sin rotación (${sessionWindowAgeDays} días) y sin MFA`;
+          riskReason = isGuest
+            ? `Identidad invitada/externa (${email}) con acceso a [${appsLabel}] que carece de segundo factor MFA y mantiene ventana de sesión de ${sessionWindowAgeDays} días.`
+            : `Cuenta sin segundo factor MFA con ventana de sesión estancada por ${sessionWindowAgeDays} días (desde ${sessionValidFromDate}).`;
+          aiDiagnosis = `Score de Riesgo ${riskEval.riskScore}/100 (${riskEval.riskLabel}). Desglose telemetría Graph: ${riskEval.breakdownFactors.join(' · ')}.`;
+          aiActionPlan = [
+            'Ejecutar PATCH /users/{id} con { accountEnabled: false } en Microsoft Graph API para cortar el acceso.',
+            'Revocar asignaciones en Enterprise Applications si el colaborador externo ya concluyó actividades.',
+          ];
+        } else if (!hasStrongMfa && (isPrivileged || appRolesEval.hasValidatorAppRole)) {
+          lastAccessSummary = `Perfil privilegiado sin MFA · Roles: ${appsLabel}`;
+          riskReason = `Identidad con privilegios administrativos o rol en aplicaciones críticas [${appsLabel}] operando únicamente con [${methodNames.join(', ')}] y ventana de sesión de ${sessionWindowAgeDays} días.`;
+          aiDiagnosis = `Score de Riesgo ${riskEval.riskScore}/100 (${riskEval.riskLabel}). Desglose telemetría Graph: ${riskEval.breakdownFactors.join(' · ')}.`;
+          aiActionPlan = [
+            'Revocar inmediatamente todos los refresh tokens y sesiones activas mediante POST /users/{id}/revokeSignInSessions.',
+            'Exigir enrolamiento de Microsoft Authenticator o llave FIDO2 antes de autorizar una nueva sesión privilegiada.',
+          ];
+        } else if (!hasStrongMfa) {
+          lastAccessSummary = `Sin MFA fuerte (${methodNames.join(', ')}) · Clave hace ${passwordAgeDays}d`;
+          riskReason = `El usuario solo registra autenticación de factor simple [${methodNames.join(', ')}] con contraseña de ${passwordAgeDays} días de antigüedad.`;
+          aiDiagnosis = `Score de Riesgo ${riskEval.riskScore}/100 (${riskEval.riskLabel}). Desglose telemetría Graph: ${riskEval.breakdownFactors.join(' · ')}.`;
+          aiActionPlan = [
+            'Invalidar sesiones actuales (revokeSignInSessions) para forzar desafío de registro MFA en el próximo inicio de sesión.',
+            'Verificar en el próximo escaneo la aparición de un método fuerte en /authentication/methods.',
+          ];
+        } else {
+          lastAccessSummary = `MFA Activo (${strongMethodNames.join(', ')}) · Sesión: ${sessionWindowAgeDays}d`;
+          riskReason = `Identidad protegida con segundo factor [${strongMethodNames.join(', ')}]. Apps asignadas: [${appsLabel}].`;
+          aiDiagnosis = `Score de Riesgo ${riskEval.riskScore}/100 (${riskEval.riskLabel}). Cumplimiento verificado en Graph API: ${riskEval.breakdownFactors.join(' · ')}.`;
+          aiActionPlan = [
+            'Mantener monitoreo continuo de ventana de sesiones y métodos MFA.',
+            'En caso de rotación periódica (>60 días) o sospecha de anomalía, ejecutar revocación preventiva de sesiones.',
+          ];
         }
 
-        // 2. Cuenta privilegiada/administrativa sin MFA -> Nivel CRÍTICO -> REVOKE_SESSION (Cerrar Sesión)
-        if (!hasStrongMfa && isPrivileged) {
-          riskSessionsCount++;
-          return {
-            id: u.id,
-            name,
-            email,
-            initials: getInitials(name),
-            department,
-            mfaStatus: 'Pendiente',
-            riskType: 'critical',
-            riskScore: 92,
-            riskLabel: 'ALTO',
-            lastAccess: `Perfil privilegiado sin MFA (Métodos: ${methodNames.join(', ')})`,
-            actionCode: 'REVOKE_SESSION',
-            actionText: 'Cerrar Sesión',
-            actionIcon: 'ph-prohibit',
-            graphEndpoint: `POST /users/${u.id}/revokeSignInSessions`,
-            remediated: false,
-            riskReason: `Cuenta con perfil administrativo o de infraestructura (${
-              u.jobTitle || department
-            }) que opera sin ningún método MFA fuerte en Entra ID.`,
-            aiDiagnosis: `Consulta en vivo a /users/${
-              u.id
-            }/authentication/methods reporta únicamente: [${methodNames.join(
-              ', '
-            )}]. Al ser un perfil privilegiado habilitado, sus sesiones activas representan riesgo crítico.`,
-            aiActionPlan: [
-              'Revocar de inmediato todas las sesiones y refresh tokens activos en Entra ID (revokeSignInSessions).',
-              'Exigir registro de Microsoft Authenticator o FIDO2 antes de permitir un nuevo acceso.',
-            ],
-            ipHistory: realTelemetryHistory,
-          };
-        }
-
-        // 3. Usuario estándar activo sin MFA -> Nivel MEDIO -> ENFORCE_MFA (Requerir MFA)
-        if (!hasStrongMfa) {
-          return {
-            id: u.id,
-            name,
-            email,
-            initials: getInitials(name),
-            department,
-            mfaStatus: 'Pendiente',
-            riskType: 'mfa',
-            riskScore: 65,
-            riskLabel: 'MEDIO',
-            lastAccess: `Sin MFA registrado (Métodos: ${methodNames.join(', ')})`,
-            actionCode: 'ENFORCE_MFA',
-            actionText: 'Requerir MFA',
-            actionIcon: 'ph-lock-key',
-            graphEndpoint: `POST /users/${u.id}/revokeSignInSessions (Enforce MFA)`,
-            remediated: false,
-            riskReason: `El usuario solo posee autenticación de factor simple [${methodNames.join(
-              ', '
-            )}] según Microsoft Graph API.`,
-            aiDiagnosis: `Verificación real mediante UserAuthenticationMethod.Read.All: No se encontraron métodos fuertes (Authenticator, Teléfono o FIDO2) asociados al Object ID ${u.id}.`,
-            aiActionPlan: [
-              'Exigir registro de MFA y reiniciar las sesiones actuales del usuario en Entra ID.',
-              'Comprobar en el siguiente escaneo que aparezca un método fuerte en /authentication/methods.',
-            ],
-            ipHistory: realTelemetryHistory,
-          };
-        }
-
-        // 4. Usuario activo CON MFA configurado en Entra ID -> Postura saludable (Opción táctica: Cerrar Sesión si se requiere)
         return {
           id: u.id,
           name,
           email,
           initials: getInitials(name),
           department,
-          mfaStatus: 'Configurado',
-          riskType: 'critical',
-          riskScore: 15,
-          riskLabel: 'BAJO',
-          lastAccess: `MFA Activo: ${strongMethodNames.join(', ')}`,
-          actionCode: 'REVOKE_SESSION',
-          actionText: 'Cerrar Sesión',
-          actionIcon: 'ph-prohibit',
-          graphEndpoint: `POST /users/${u.id}/revokeSignInSessions`,
-          remediated: true,
-          riskReason: `Identidad protegida en Entra ID con segundo factor activo: ${strongMethodNames.join(
-            ', '
-          )}.`,
-          aiDiagnosis: `Cumplimiento verificado en Graph API (/users/${
-            u.id
-          }/authentication/methods). Métodos registrados: [${methodNames.join(', ')}].`,
-          aiActionPlan: [
-            'Mantener monitoreo periódico de sesiones.',
-            'En caso de sospecha de robo de token, ejecutar revocación preventiva de sesiones.',
-          ],
+          mfaStatus,
+          riskType: riskEval.riskType,
+          riskScore: riskEval.riskScore,
+          riskLabel: riskEval.riskLabel,
+          lastAccess: lastAccessSummary,
+          actionCode: riskEval.actionCode,
+          actionText: riskEval.actionText,
+          actionIcon: riskEval.actionIcon,
+          graphEndpoint,
+          remediated: isAccountDisabled || isHealthyProtected,
+          riskReason,
+          aiDiagnosis,
+          aiActionPlan,
           ipHistory: realTelemetryHistory,
+          telemetryMeta: {
+            accountEnabled: !isAccountDisabled,
+            isGuest,
+            isPrivileged,
+            hasStrongMfa,
+            hasPhishingResistantMfa,
+            sessionValidFromIso: u.signInSessionsValidFromDateTime || null,
+            sessionWindowAgeDays,
+            passwordAgeDays,
+            assignedEnterpriseApps: appRolesEval.assignedAppsSummary,
+          },
         };
       }
     );
+
+    // Ordenamos por puntaje de riesgo descendente para priorizar las identidades más críticas en el Dashboard
+    identities.sort((a, b) => b.riskScore - a.riskScore);
 
     return {
       totalIdentities: graphUsers.length,
@@ -422,7 +811,7 @@ export class EntraGraphService {
 
   /**
    * Ejecuta una de las 3 remediaciones del MVP contra Microsoft Graph API:
-   * - REVOKE_SESSION: Cierra todas las sesiones activas del usuario en Entra ID
+   * - REVOKE_SESSION: Cierra todas las sesiones activas y actualiza signInSessionsValidFromDateTime en Entra ID
    * - DISABLE_ACCOUNT: Bloquea la cuenta del usuario en Entra ID (accountEnabled: false)
    * - ENFORCE_MFA: Invalida sesiones actuales y exige desafío MFA en el próximo inicio de sesión
    */
@@ -445,7 +834,8 @@ export class EntraGraphService {
           executedInGraph: true,
           graphEndpoint: `POST ${endpoint}`,
           httpStatus: '200 OK (Graph API)',
-          detailMessage: 'Sesiones y tokens de actualización revocados en Entra ID.',
+          detailMessage:
+            'Sesiones y refresh tokens revocados en Microsoft Entra ID (signInSessionsValidFromDateTime actualizado).',
         };
       }
 
@@ -468,7 +858,7 @@ export class EntraGraphService {
         graphEndpoint: `POST ${endpoint} + MFA Requirement`,
         httpStatus: '200 OK (Graph API)',
         detailMessage:
-          'Requerimiento de MFA aplicado y sesiones reiniciadas para forzar enrolamiento.',
+          'Requerimiento de MFA aplicado y sesiones reiniciadas en Entra ID para forzar enrolamiento.',
       };
     } catch (error: unknown) {
       const errMsg = error instanceof Error ? error.message : 'Error en Graph API';

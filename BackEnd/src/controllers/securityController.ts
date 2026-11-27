@@ -237,17 +237,22 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
       redirect_uri: effectiveRedirectUri,
     });
 
-    if (clientSecret) {
-      bodyParams.append('client_secret', clientSecret);
-    }
     if (codeVerifier && typeof codeVerifier === 'string' && codeVerifier.trim()) {
       bodyParams.append('code_verifier', codeVerifier.trim());
     }
+    // En Entra ID con cliente público / SPA + PKCE (AADSTS700025), no se debe adjuntar client_secret
+    // en el grant authorization_code (CLIENT_SECRET se reserva para ClientSecretCredential de Graph API).
+    if (process.env.AZURE_AUTH_CODE_USE_SECRET === 'true' && clientSecret) {
+      bodyParams.append('client_secret', clientSecret);
+    }
+
+    const requestOrigin = new URL(effectiveRedirectUri).origin;
 
     const tokenRes = await fetch(tokenEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: requestOrigin,
       },
       body: bodyParams.toString(),
       signal: AbortSignal.timeout(8000),
@@ -374,33 +379,68 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
 
     const scanResult = await EntraGraphService.scanTenantDirectory();
 
-    // 1. Consultar remediaciones ya ejecutadas en PostgreSQL para mantener su estado mitigado
-    const remediatedByTarget = new Map<string, Set<string>>();
+    // 1. Consultar remediaciones exitosas en PostgreSQL con su timestamp para reconciliación inteligente
+    const remediatedByTarget = new Map<
+      string,
+      Array<{ action: string; createdAtMs: number }>
+    >();
     try {
       const remLogs = await pool.query(
-        `SELECT LOWER(tgt_usr) AS target_key, act_code
+        `SELECT LOWER(tgt_usr) AS target_key, act_code, created_at, details
          FROM app_audit_logs
-         WHERE act_code IN ('ENFORCE_MFA', 'REVOKE_SESSION', 'DISABLE_ACCOUNT')`
+         WHERE act_code IN ('ENFORCE_MFA', 'REVOKE_SESSION', 'DISABLE_ACCOUNT')
+         ORDER BY created_at DESC`
       );
       for (const row of remLogs.rows) {
         const key = String(row.target_key || '').trim();
         if (!key) continue;
-        if (!remediatedByTarget.has(key)) {
-          remediatedByTarget.set(key, new Set());
+        // Ignorar intentos de remediación que hayan fallado en Graph API
+        if (row.details && row.details.executedInGraph === false) {
+          continue;
         }
-        remediatedByTarget.get(key)!.add(String(row.act_code));
+        if (!remediatedByTarget.has(key)) {
+          remediatedByTarget.set(key, []);
+        }
+        remediatedByTarget.get(key)!.push({
+          action: String(row.act_code),
+          createdAtMs: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+        });
       }
     } catch (remErr) {
       console.warn('⚠️ Aviso al consultar remediaciones previas en PostgreSQL:', remErr);
     }
 
-    // 2. Reconciliar identidades escaneadas con las remediaciones registradas en BD
+    const nowMs = Date.now();
+    const EVENTUAL_CONSISTENCY_WINDOW_MS = 10 * 60 * 1000; // 10 minutos
+
+    // 2. Reconciliar identidades escaneadas con telemetría real de Graph API y bitácora PostgreSQL
     const reconciledIdentities = scanResult.identities.map((identity) => {
-      const actionsApplied =
+      const historyForUser =
         remediatedByTarget.get(identity.email.toLowerCase()) ||
         remediatedByTarget.get(identity.id.toLowerCase());
 
-      if (!actionsApplied || actionsApplied.size === 0) {
+      if (!historyForUser || historyForUser.length === 0) {
+        return identity;
+      }
+
+      const actionsApplied = new Set<string>();
+      for (const entry of historyForUser) {
+        if (entry.action === 'DISABLE_ACCOUNT') {
+          // Si en Graph API la cuenta aparece habilitada (accountEnabled: true) y el log de bloqueo tiene >10 min,
+          // significa que fue rehabilitada en Azure Portal -> prevalece el estado vivo de Graph API.
+          const isCurrentlyDisabledInGraph =
+            identity.telemetryMeta?.accountEnabled === false;
+          const isWithinConsistencyWindow =
+            nowMs - entry.createdAtMs <= EVENTUAL_CONSISTENCY_WINDOW_MS;
+          if (isCurrentlyDisabledInGraph || isWithinConsistencyWindow) {
+            actionsApplied.add('DISABLE_ACCOUNT');
+          }
+        } else {
+          actionsApplied.add(entry.action);
+        }
+      }
+
+      if (actionsApplied.size === 0) {
         return identity;
       }
 
@@ -410,10 +450,14 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
         actionsApplied.has('DISABLE_ACCOUNT') ||
         mfaEnforcedInDb;
 
+      const isNowRemediated = identity.remediated || actionMatched;
+
       return {
         ...identity,
-        remediated: identity.remediated || actionMatched,
+        remediated: isNowRemediated,
         mfaStatus: mfaEnforcedInDb ? ('Configurado' as const) : identity.mfaStatus,
+        riskScore: isNowRemediated ? Math.min(identity.riskScore, 18) : identity.riskScore,
+        riskLabel: isNowRemediated ? ('BAJO' as const) : identity.riskLabel,
       };
     });
 
@@ -568,9 +612,27 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
       });
     }
 
+    const actorOid = (req.authUser?.oid || '').trim().toLowerCase();
     const actorUpn = req.authUser?.upn || 'admin@entraid.local';
     const actorName = req.authUser?.name || actorUpn;
     const actorAppRole = req.authUser?.appRole || 'Administrador_Remediacion';
+
+    // Prevención de Auto-Bloqueo (Self-Lockout Guard): Impide que el administrador deshabilite su propia cuenta en sesión
+    if (
+      actionCode === 'DISABLE_ACCOUNT' &&
+      ((actorOid &&
+        (targetIdentifier.toLowerCase() === actorOid ||
+          (targetUserId || '').trim().toLowerCase() === actorOid)) ||
+        targetIdentifier.toLowerCase() === actorUpn.toLowerCase() ||
+        targetUpnDisplay.toLowerCase() === actorUpn.toLowerCase())
+    ) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'SELF_LOCKOUT_PREVENTED',
+        message:
+          'Operación bloqueada por seguridad: No puede deshabilitar (DISABLE_ACCOUNT) su propia cuenta administrativa actualmente en sesión.',
+      });
+    }
 
     // 1. Ejecutar acción en Microsoft Graph API
     const graphOutcome = await EntraGraphService.executeRemediation(
@@ -616,7 +678,18 @@ export const executeRemediationAndAudit = async (req: Request, res: Response) =>
       details: row.details,
     };
 
-    // 3. Si la remediación reduce usuarios sin MFA (ENFORCE_MFA o DISABLE_ACCOUNT), actualizar sec_score_hist
+    // 3. Si la remediación falló en Microsoft Graph API, retornamos error 502 manteniendo el log de auditoría
+    if (!graphOutcome.executedInGraph) {
+      return res.status(502).json({
+        status: 'error',
+        code: 'GRAPH_REMEDIATION_FAILED',
+        message: `Microsoft Graph API rechazó la acción ${actionCode} sobre ${targetUpnDisplay}: ${graphOutcome.detailMessage}`,
+        executedInGraph: false,
+        auditLog: auditLogEntry,
+      });
+    }
+
+    // 4. Si la remediación exitosa reduce usuarios sin MFA (ENFORCE_MFA o DISABLE_ACCOUNT), actualizar sec_score_hist
     let scoreHistoryList = undefined;
     try {
       if (actionCode === 'ENFORCE_MFA' || actionCode === 'DISABLE_ACCOUNT') {

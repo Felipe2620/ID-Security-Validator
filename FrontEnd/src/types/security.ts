@@ -3,6 +3,14 @@ export type RoleCode =
   | 'Administrador_Remediacion'
   | 'Auditor_Lectura';
 
+export type AppPermission =
+  | 'dashboard:read'
+  | 'scan:execute'
+  | 'audit:read'
+  | 'remediation:execute'
+  | 'modules:manage'
+  | 'tenant:test';
+
 export type TabId = 'dashboard' | 'audit' | 'modules';
 
 export interface RolePermissions {
@@ -20,6 +28,15 @@ export interface VerifiedJwtMetadata {
   expiresAt: string;
 }
 
+export interface DecodedJwtRuntimeInfo {
+  exp?: number;
+  iat?: number;
+  roles: string[];
+  scopes: string[];
+  tid?: string;
+  oid?: string;
+}
+
 export interface TeamMemberAccount {
   id: string;
   fullName: string;
@@ -30,9 +47,11 @@ export interface TeamMemberAccount {
   avatarBg: string;
   initials: string;
   scopes: string[];
+  grantedPermissions: AppPermission[];
   description: string;
   permissions: RolePermissions;
   tokenValidation?: VerifiedJwtMetadata;
+  jwtRuntime?: DecodedJwtRuntimeInfo;
 }
 
 export interface IpAccessRecord {
@@ -105,4 +124,3 @@ export interface ContainerStatusItem {
   statusLabel: string;
   healthy: boolean;
 }
-

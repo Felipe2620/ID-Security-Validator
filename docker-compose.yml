@@ -36,7 +36,9 @@ services:
       - CLIENT_SECRET=${CLIENT_SECRET}
       - AZURE_ISSUER=${AZURE_ISSUER}
       - AZURE_AUDIENCE=${AZURE_AUDIENCE:-}
+      - AZURE_API_SCOPE=${AZURE_API_SCOPE:-}
       - AZURE_JWKS_URI=${AZURE_JWKS_URI:-}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
     depends_on:
       postgres_db:
         condition: service_healthy

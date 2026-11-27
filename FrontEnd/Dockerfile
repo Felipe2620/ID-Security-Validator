@@ -1,5 +1,5 @@
 # Usar imagen oficial de Node.js ligera
-FROM node:20-alpine
+FROM node:22-alpine
 
 # Crear y definir el directorio de trabajo
 WORKDIR /app

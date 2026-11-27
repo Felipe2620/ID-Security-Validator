@@ -1,4 +1,5 @@
 import type {
+  AppPermission,
   RoleCode,
   RolePermissions,
   TeamMemberAccount,
@@ -25,6 +26,7 @@ export interface DecodedEntraClaims {
   tid?: string;
   roles?: string[];
   scp?: string;
+  iat?: number;
   exp?: number;
   nonce?: string;
 }
@@ -62,6 +64,7 @@ const ROLE_METADATA: Record<
     label: string;
     avatarBg: string;
     acceptedValues: readonly string[];
+    grantedPermissions: readonly AppPermission[];
     permissions: RolePermissions;
   }
 > = {
@@ -76,6 +79,14 @@ const ROLE_METADATA: Record<
       'global administrator',
       'administrator',
       'administrador',
+    ],
+    grantedPermissions: [
+      'dashboard:read',
+      'scan:execute',
+      'audit:read',
+      'remediation:execute',
+      'modules:manage',
+      'tenant:test',
     ],
     permissions: {
       canViewDashboard: true,
@@ -95,6 +106,12 @@ const ROLE_METADATA: Record<
       'remediation',
       'operador_remediacion',
     ],
+    grantedPermissions: [
+      'dashboard:read',
+      'scan:execute',
+      'audit:read',
+      'remediation:execute',
+    ],
     permissions: {
       canViewDashboard: true,
       canViewAuditLogs: true,
@@ -113,6 +130,7 @@ const ROLE_METADATA: Record<
       'security_reader',
       'auditor_seguridad',
     ],
+    grantedPermissions: ['dashboard:read', 'scan:execute', 'audit:read'],
     permissions: {
       canViewDashboard: true,
       canViewAuditLogs: true,
@@ -220,15 +238,25 @@ export function buildTeamAccountFromVerifiedBackend(
     name: string;
     tenantId: string;
     roles: string[];
+    scopes?: string[];
     appRole: RoleCode;
     roleLabel?: string;
+    permissions?: AppPermission[];
     permissionFlags?: RolePermissions;
   },
-  tokenValidation?: VerifiedJwtMetadata
+  tokenValidation?: VerifiedJwtMetadata,
+  decodedClaims?: DecodedEntraClaims | null
 ): TeamMemberAccount {
   const roleCode = backendUser.appRole;
   const meta = ROLE_METADATA[roleCode] || ROLE_METADATA.Auditor_Lectura;
   const fullName = backendUser.name || backendUser.upn.split('@')[0];
+  const rawScopesFromJwt =
+    typeof decodedClaims?.scp === 'string'
+      ? decodedClaims.scp.split(' ').map((s) => s.trim()).filter(Boolean)
+      : backendUser.scopes || [];
+  const rawRolesFromJwt = Array.isArray(decodedClaims?.roles)
+    ? decodedClaims.roles
+    : backendUser.roles;
 
   return {
     id: backendUser.oid,
@@ -240,10 +268,22 @@ export function buildTeamAccountFromVerifiedBackend(
     avatarBg: meta.avatarBg,
     initials: getInitialsFromFullName(fullName),
     scopes: backendUser.roles.length > 0 ? backendUser.roles : [roleCode],
+    grantedPermissions:
+      backendUser.permissions && backendUser.permissions.length > 0
+        ? backendUser.permissions
+        : [...meta.grantedPermissions],
     description:
       'Sesión verificada criptográficamente en Backend mediante JWKS (RS256), Emisor (iss), Receptor (aud) y App Roles de Entra ID.',
     permissions: backendUser.permissionFlags || { ...meta.permissions },
     tokenValidation,
+    jwtRuntime: {
+      exp: decodedClaims?.exp,
+      iat: decodedClaims?.iat,
+      roles: rawRolesFromJwt,
+      scopes: rawScopesFromJwt,
+      tid: decodedClaims?.tid || backendUser.tenantId,
+      oid: decodedClaims?.oid || backendUser.oid,
+    },
   };
 }
 
@@ -280,6 +320,25 @@ export function clearEntraJwtSession(): void {
     clearTransientPkceParams();
   } catch {
     // ignore
+  }
+}
+
+export async function terminateEntraSessionOnServer(
+  apiBaseUrl: string,
+  csrfToken: string
+): Promise<void> {
+  try {
+    await fetch(`${apiBaseUrl.replace(/\/+$/, '')}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+  } catch {
+    // Cierre local en sessionStorage ya completado
   }
 }
 
@@ -325,8 +384,10 @@ export async function verifyJwtSessionWithBackend(
       name: string;
       tenantId: string;
       roles: string[];
+      scopes?: string[];
       appRole: RoleCode;
       roleLabel?: string;
+      permissions?: AppPermission[];
       permissionFlags?: RolePermissions;
     };
     tokenValidation?: VerifiedJwtMetadata;
@@ -344,7 +405,8 @@ export async function verifyJwtSessionWithBackend(
 
   const account = buildTeamAccountFromVerifiedBackend(
     payload.user,
-    payload.tokenValidation
+    payload.tokenValidation,
+    decodedClaims
   );
 
   saveEntraJwtSession(cleanJwt);

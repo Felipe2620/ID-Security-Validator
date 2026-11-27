@@ -365,6 +365,9 @@ export const exchangeEntraAuthCode = async (req: Request, res: Response) => {
   }
 };
 
+let lastPersistedScanAtMs = 0;
+const MIN_AUTO_PERSIST_INTERVAL_MS = 15_000;
+
 /**
  * GET /api/security/scan
  * 1. Escanea identidades y métodos MFA reales en Microsoft Graph API.
@@ -376,8 +379,12 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
     const actorUpn = req.authUser?.upn || 'usuario@entraid.local';
     const actorName = req.authUser?.name || actorUpn;
     const actorAppRole = req.authUser?.appRole || 'Auditor_Lectura';
+    const forceRefresh =
+      req.query.refresh === 'true' || req.query.force === 'true';
 
-    const scanResult = await EntraGraphService.scanTenantDirectory();
+    const scanResult = await EntraGraphService.scanTenantDirectory({
+      forceRefresh,
+    });
 
     // 1. Consultar remediaciones exitosas en PostgreSQL con su timestamp para reconciliación inteligente
     const remediatedByTarget = new Map<
@@ -472,57 +479,65 @@ export const scanTenantAndPersist = async (req: Request, res: Response) => {
       (u) => u.riskType === 'inactive' && !u.remediated
     ).length;
 
-    // 4. Guardar corte histórico en sec_score_hist
-    try {
-      await pool.query(
-        `INSERT INTO sec_score_hist (no_mfa_cnt, total_usrs) VALUES ($1, $2)`,
-        [sinMfaPending, scanResult.totalIdentities]
-      );
-    } catch (dbErr) {
-      console.warn('⚠️ Error al insertar en sec_score_hist:', dbErr);
-    }
+    // 4. Guardar corte histórico en sec_score_hist y evento en app_audit_logs
+    // (evita duplicados por montajes concurrentes de React StrictMode a menos que sea refresh explícito)
+    const shouldPersistNewCut =
+      forceRefresh ||
+      Date.now() - lastPersistedScanAtMs >= MIN_AUTO_PERSIST_INTERVAL_MS;
 
-    // 5. Registrar evento de escaneo en app_audit_logs con el Rol de Aplicación real del JWT
     let insertedAuditLog = null;
-    try {
-      const auditDetails = {
-        httpStatus: 'Completado',
-        graphEndpoint: 'GET /users + /authentication/methods (Graph API)',
-        adminName: actorName,
-        totalScanned: scanResult.totalIdentities,
-      };
-
-      const insertRes = await pool.query(
-        `INSERT INTO app_audit_logs (adm_usr, usr_role, act_code, tgt_usr, details)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, adm_usr, usr_role, act_code, tgt_usr, details, created_at`,
-        [
-          actorUpn,
-          actorAppRole,
-          'TENANT_SCAN',
-          `Directorio Entra ID (${scanResult.totalIdentities} usuarios)`,
-          JSON.stringify(auditDetails),
-        ]
-      );
-
-      const row = insertRes.rows[0];
-      if (row) {
-        insertedAuditLog = {
-          id: row.id,
-          created_at:
-            new Date(row.created_at).toISOString().replace('T', ' ').substring(0, 19) +
-            ' UTC',
-          adm_usr: row.adm_usr,
-          adm_name: actorName,
-          usr_role: actorAppRole,
-          act_code: 'TENANT_SCAN',
-          actionLabel: ACTION_LABELS.TENANT_SCAN,
-          tgt_usr: row.tgt_usr,
-          details: row.details,
-        };
+    if (shouldPersistNewCut) {
+      lastPersistedScanAtMs = Date.now();
+      try {
+        await pool.query(
+          `INSERT INTO sec_score_hist (no_mfa_cnt, total_usrs) VALUES ($1, $2)`,
+          [sinMfaPending, scanResult.totalIdentities]
+        );
+      } catch (dbErr) {
+        console.warn('⚠️ Error al insertar en sec_score_hist:', dbErr);
       }
-    } catch (dbErr) {
-      console.warn('⚠️ Error al insertar escaneo en app_audit_logs:', dbErr);
+
+      // 5. Registrar evento de escaneo en app_audit_logs con el Rol de Aplicación real del JWT
+      try {
+        const auditDetails = {
+          httpStatus: 'Completado',
+          graphEndpoint: 'GET /users + /$batch authentication/methods (Graph API)',
+          adminName: actorName,
+          totalScanned: scanResult.totalIdentities,
+        };
+
+        const insertRes = await pool.query(
+          `INSERT INTO app_audit_logs (adm_usr, usr_role, act_code, tgt_usr, details)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, adm_usr, usr_role, act_code, tgt_usr, details, created_at`,
+          [
+            actorUpn,
+            actorAppRole,
+            'TENANT_SCAN',
+            `Directorio Entra ID (${scanResult.totalIdentities} usuarios)`,
+            JSON.stringify(auditDetails),
+          ]
+        );
+
+        const row = insertRes.rows[0];
+        if (row) {
+          insertedAuditLog = {
+            id: row.id,
+            created_at:
+              new Date(row.created_at).toISOString().replace('T', ' ').substring(0, 19) +
+              ' UTC',
+            adm_usr: row.adm_usr,
+            adm_name: actorName,
+            usr_role: actorAppRole,
+            act_code: 'TENANT_SCAN',
+            actionLabel: ACTION_LABELS.TENANT_SCAN,
+            tgt_usr: row.tgt_usr,
+            details: row.details,
+          };
+        }
+      } catch (dbErr) {
+        console.warn('⚠️ Error al insertar escaneo en app_audit_logs:', dbErr);
+      }
     }
 
     // 6. Consultar el historial actualizado de PostgreSQL (logs y cortes de puntaje)

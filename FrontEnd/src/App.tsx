@@ -2,17 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SecurityTrendChart, VulnerabilityDonutChart } from './components/Charts';
 import { Icon } from './components/Icons';
 import { ViewSkeleton } from './components/Skeletons';
-import {
-  INITIAL_CONTAINERS,
-  INITIAL_UNAUTHENTICATED_USER,
-} from './data/mockSecurityData';
+import { Can, useAuth } from './context/AuthContext';
+import { INITIAL_CONTAINERS } from './data/mockSecurityData';
 import type {
   AuditLogEntry,
   ContainerStatusItem,
   RiskCategory,
   SecScoreRecord,
   TabId,
-  TeamMemberAccount,
   VulnerableIdentity,
 } from './types/security';
 import {
@@ -23,20 +20,11 @@ import {
 import {
   buildSecureRequestHeaders,
   clampNumericRange,
-  getOrCreateCsrfToken,
   getSecurityEnvConfig,
   isValidClientOrTenantId,
   isValidTenantConnectionPayload,
   sanitizeTextInput,
 } from './utils/securityValidation';
-import {
-  clearEntraJwtSession,
-  EntraAuthHttpError,
-  getSavedEntraJwt,
-  handleEntraRedirectIfPresent,
-  startEntraMsalLoginRedirect,
-  verifyJwtSessionWithBackend,
-} from './utils/msalEntraClient';
 
 type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -77,7 +65,22 @@ function applyThemeToDomAtomically(nextIsDark: boolean): void {
 
 export function App() {
   const envConfig = useMemo(() => getSecurityEnvConfig(), []);
-  const csrfToken = useMemo(() => getOrCreateCsrfToken(), []);
+  const {
+    isAuthenticated,
+    isInitializingAuth,
+    isLoggingIn,
+    currentUser,
+    jwt,
+    csrfToken,
+    jwtRemainingSeconds,
+    isReadOnlyAuditor,
+    lastAuthEvent,
+    clearAuthEvent,
+    hasPermission,
+    loginWithEntraRedirect,
+    loginWithRawJwt,
+    logout,
+  } = useAuth();
 
   const [customLogoAvailable, setCustomLogoAvailable] = useState<boolean>(true);
 
@@ -132,11 +135,6 @@ export function App() {
     }
   }, [isDark, themePref]);
 
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [currentUser, setCurrentUser] = useState<TeamMemberAccount>(
-    INITIAL_UNAUTHENTICATED_USER
-  );
-  const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -157,6 +155,7 @@ export function App() {
   const [selectedModule, setSelectedModule] = useState<1 | 2 | 3>(1);
   const [isPageLoading, setIsPageLoading] = useState<boolean>(false);
   const [isRescanning, setIsRescanning] = useState<boolean>(false);
+  const inFlightSyncRef = useRef<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [ariaAnnouncement, setAriaAnnouncement] = useState<string>('');
   const toastTimersRef = useRef<Map<number, number>>(new Map());
@@ -221,7 +220,6 @@ export function App() {
   const [identities, setIdentities] = useState<VulnerableIdentity[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [scoreHistory, setScoreHistory] = useState<SecScoreRecord[]>([]);
-  const [trendPeriod, setTrendPeriod] = useState<'monthly' | 'weekly'>('monthly');
 
   const [identitySearch, setIdentitySearch] = useState<string>('');
   const [deptFilter, setDeptFilter] = useState<string>('all');
@@ -235,6 +233,9 @@ export function App() {
 
   const [profileModalUserId, setProfileModalUserId] = useState<string | null>(null);
   const [confirmModalUserId, setConfirmModalUserId] = useState<string | null>(null);
+  const [confirmModalActionCode, setConfirmModalActionCode] = useState<
+    VulnerableIdentity['actionCode'] | null
+  >(null);
   const [selectedAuditLogId, setSelectedAuditLogId] = useState<number | null>(null);
   const [trendDetailPopup, setTrendDetailPopup] = useState<TrendDetailPopupState | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
@@ -277,7 +278,7 @@ export function App() {
   const [clientSecretMaskedInput, setClientSecretMaskedInput] = useState<string>('');
   const [isTestingConn, setIsTestingConn] = useState<boolean>(false);
   const [backendConnectionInfo, setBackendConnectionInfo] = useState<string>(
-    'Conexión Activa y Sincronizada'
+    'Pendiente de verificación'
   );
   const [containers, setContainers] = useState<ContainerStatusItem[]>(INITIAL_CONTAINERS);
 
@@ -358,6 +359,12 @@ export function App() {
     remediatedInactiveCount,
   ]);
 
+  const [visibleIdentitiesCount, setVisibleIdentitiesCount] = useState<number>(50);
+
+  useEffect(() => {
+    setVisibleIdentitiesCount(50);
+  }, [identitySearch, deptFilter, mfaFilter, riskCategoryFilter]);
+
   const filteredIdentities = useMemo(() => {
     const q = sanitizeTextInput(identitySearch, 100).trim().toLowerCase();
     return identities.filter((item) => {
@@ -372,6 +379,11 @@ export function App() {
       return matchesSearch && matchesDept && matchesMfa && matchesCategory;
     });
   }, [identities, identitySearch, deptFilter, mfaFilter, riskCategoryFilter]);
+
+  const displayedIdentities = useMemo(
+    () => filteredIdentities.slice(0, visibleIdentitiesCount),
+    [filteredIdentities, visibleIdentitiesCount]
+  );
 
   const filteredAuditLogs = useMemo(() => {
     const q = sanitizeTextInput(auditSearch, 100).trim().toLowerCase();
@@ -390,6 +402,19 @@ export function App() {
     });
   }, [auditLogs, auditSearch, auditActionFilter, auditActorFilter]);
 
+  const availableAuditActors = useMemo(
+    () =>
+      Array.from(
+        new Set(auditLogs.map((log) => log.adm_name).filter((name) => Boolean(name && name.trim())))
+      ).sort((a, b) => a.localeCompare(b)),
+    [auditLogs]
+  );
+
+  const configuredMfaCount = useMemo(
+    () => identities.filter((u) => u.mfaStatus === 'Configurado').length,
+    [identities]
+  );
+
   const profileModalUser = useMemo(
     () => identities.find((u) => u.id === profileModalUserId) || null,
     [identities, profileModalUserId]
@@ -399,6 +424,21 @@ export function App() {
     () => identities.find((u) => u.id === confirmModalUserId) || null,
     [identities, confirmModalUserId]
   );
+
+  const REMEDIATION_ACTION_META: Partial<
+    Record<VulnerableIdentity['actionCode'], { label: string; icon: string }>
+  > = {
+    ENFORCE_MFA: { label: 'Requerir MFA', icon: 'lock-key' },
+    REVOKE_SESSION: { label: 'Cerrar Sesión', icon: 'prohibit' },
+    DISABLE_ACCOUNT: { label: 'Bloquear Usuario', icon: 'user-minus' },
+  };
+
+  const activeConfirmActionCode: VulnerableIdentity['actionCode'] =
+    confirmModalActionCode || confirmModalUser?.actionCode || 'ENFORCE_MFA';
+  const activeConfirmActionText =
+    REMEDIATION_ACTION_META[activeConfirmActionCode]?.label ||
+    confirmModalUser?.actionText ||
+    'Aplicar Remediación';
 
   const selectedAuditLog = useMemo(
     () => auditLogs.find((log) => log.id === selectedAuditLogId) || null,
@@ -441,22 +481,33 @@ export function App() {
     setIsProfileMenuOpen(false);
   };
 
-  const syncScanAndAuditFromBackend = async (tokenOverride?: string) => {
+  const syncScanAndAuditFromBackend = async (
+    tokenOverride?: string,
+    forceRefresh = false
+  ) => {
+    if (inFlightSyncRef.current && !forceRefresh) {
+      return false;
+    }
+    inFlightSyncRef.current = true;
+    setIsRescanning(true);
+
     try {
       const headers = buildSecureRequestHeaders(csrfToken, tokenOverride);
-      const [scanRes, logsRes] = await Promise.all([
-        fetch(`${envConfig.apiBaseUrl}/api/security/scan`, {
-          method: 'GET',
-          headers,
-        }),
-        fetch(`${envConfig.apiBaseUrl}/api/security/audit-logs`, {
-          method: 'GET',
-          headers,
-        }),
-      ]);
+      const scanUrl = forceRefresh
+        ? `${envConfig.apiBaseUrl}/api/security/scan?refresh=true`
+        : `${envConfig.apiBaseUrl}/api/security/scan`;
+
+      const scanRes = await fetch(scanUrl, {
+        method: 'GET',
+        headers,
+      });
 
       if (scanRes.status === 401 || scanRes.status === 403) {
         const errBody = await scanRes.json().catch(() => ({}));
+        if (scanRes.status === 401 && errBody.code === 'TOKEN_EXPIRED') {
+          await logout('El token JWT expiró durante la sincronización con el servidor.');
+          return false;
+        }
         setGraphErrorModal({
           open: true,
           missingScope:
@@ -483,171 +534,109 @@ export function App() {
         return false;
       }
 
-      if (scanRes.ok) {
-        const scanData = await scanRes.json();
-        if (Array.isArray(scanData.identities)) {
-          setIdentities(scanData.identities);
-        }
-        if (scanData.kpis) {
-          setScannedBaseKpis({
-            totalIdentities: Number(scanData.kpis.totalIdentities) || 0,
-            sinMfa: Number(scanData.kpis.sinMfa) || 0,
-            riskSessions: Number(scanData.kpis.riskSessions) || 0,
-            inactiveAccounts: Number(scanData.kpis.inactiveAccounts) || 0,
-          });
-        }
-        if (scanData.auditLog) {
-          setAuditLogs((prev) => [scanData.auditLog, ...prev]);
-        }
+      const scanData = await scanRes.json();
+      if (Array.isArray(scanData.identities)) {
+        setIdentities(scanData.identities);
       }
-
-      if (logsRes.ok) {
-        const logsData = await logsRes.json();
-        if (Array.isArray(logsData.auditLogs)) {
-          setAuditLogs(logsData.auditLogs);
-        }
-        if (Array.isArray(logsData.scoreHistory)) {
-          setScoreHistory(logsData.scoreHistory);
-        }
+      if (scanData.kpis) {
+        setScannedBaseKpis({
+          totalIdentities: Number(scanData.kpis.totalIdentities) || 0,
+          sinMfa: Number(scanData.kpis.sinMfa) || 0,
+          riskSessions: Number(scanData.kpis.riskSessions) || 0,
+          inactiveAccounts: Number(scanData.kpis.inactiveAccounts) || 0,
+        });
+      }
+      if (Array.isArray(scanData.auditLogs)) {
+        setAuditLogs(scanData.auditLogs);
+      } else if (scanData.auditLog) {
+        setAuditLogs((prev) => [scanData.auditLog, ...prev]);
+      }
+      if (Array.isArray(scanData.scoreHistory)) {
+        setScoreHistory(scanData.scoreHistory);
       }
       return true;
-    } catch {
+    } catch (syncErr) {
+      const errMsg =
+        syncErr instanceof Error ? syncErr.message : 'Error de red al sincronizar el escáner';
+      console.error('Error en syncScanAndAuditFromBackend:', errMsg);
+      showToast(`No se pudo sincronizar el escaneo inicial: ${errMsg}`, 'warning');
       return false;
+    } finally {
+      inFlightSyncRef.current = false;
+      setIsRescanning(false);
     }
   };
 
+  // Reacciona automáticamente a eventos de AuthContext (login, expiración de claim exp, errores 401/403 y logout)
   useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const msalResult = await handleEntraRedirectIfPresent(
-          envConfig.apiBaseUrl,
-          envConfig.defaultTenantId,
-          envConfig.defaultClientId,
-          csrfToken
-        );
-        if (!active) return;
+    if (!lastAuthEvent) return;
 
-        if (msalResult) {
-          setCurrentUser(msalResult.account);
-          setIsAuthenticated(true);
-          setActiveTab('dashboard');
-          showToast(
-            `Autenticado con Entra ID como ${msalResult.account.fullName} (${msalResult.account.roleLabel}).`,
-            'success'
-          );
-          await syncScanAndAuditFromBackend(msalResult.jwt);
-          return;
-        }
+    if (lastAuthEvent.type === 'login_success') {
+      setActiveTab('dashboard');
+      showToast(lastAuthEvent.message, 'success');
+    } else if (lastAuthEvent.type === 'logout') {
+      showToast(lastAuthEvent.message, 'info');
+    } else if (
+      lastAuthEvent.type === 'auth_error' ||
+      lastAuthEvent.type === 'session_expired'
+    ) {
+      setGraphErrorModal({
+        open: true,
+        missingScope: lastAuthEvent.errorScope || 'Autenticación / RBAC JWT',
+        reason: lastAuthEvent.message,
+      });
+      showToast(lastAuthEvent.message, 'warning');
+    }
 
-        const existingJwt = getSavedEntraJwt();
-        if (existingJwt) {
-          try {
-            const verifiedSession = await verifyJwtSessionWithBackend(
-              envConfig.apiBaseUrl,
-              existingJwt,
-              csrfToken
-            );
-            if (!active) return;
-            setCurrentUser(verifiedSession.account);
-            setIsAuthenticated(true);
-            await syncScanAndAuditFromBackend(verifiedSession.jwt);
-          } catch {
-            clearEntraJwtSession();
-          }
-        }
-      } catch (err) {
-        if (!active) return;
-        clearEntraJwtSession();
-        const msg = err instanceof Error ? err.message : 'Error en retorno OIDC Entra ID';
-        const scopeLabel =
-          err instanceof EntraAuthHttpError
-            ? err.status === 403
-              ? `Autorización RBAC (${err.code})`
-              : `Autenticación JWKS/OIDC (${err.code})`
-            : 'Intercambio OAuth / Permisos Entra ID';
-        console.error('❌ Error procesando sesión de Microsoft Entra ID:', err);
-        setGraphErrorModal({
-          open: true,
-          missingScope: scopeLabel,
-          reason: msg,
-        });
-        showToast(msg, 'warning');
-      }
-    })();
-    return () => {
-      active = false;
-    };
+    clearAuthEvent();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [lastAuthEvent, clearAuthEvent]);
+
+  // Cuando hay un JWT autenticado activo, sincroniza inventario y bitácora según los permisos del rol
+  useEffect(() => {
+    if (!isAuthenticated || !jwt) {
+      setIdentities([]);
+      setAuditLogs([]);
+      setScoreHistory([]);
+      setScannedBaseKpis(null);
+      return;
+    }
+    void syncScanAndAuditFromBackend(jwt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, jwt]);
+
+  // Si el rol activo es Auditor_Lectura, fuerza siempre el enmascaramiento PII en exportaciones
+  useEffect(() => {
+    if (isReadOnlyAuditor) {
+      setExportMaskSensitive(true);
+    }
+  }, [isReadOnlyAuditor]);
 
   const handleMsalEntraLogin = async () => {
-    try {
-      setIsLoggingIn(true);
-      showToast('Redirigiendo a Microsoft Entra ID (OIDC PKCE + JWKS)...', 'info');
-      await startEntraMsalLoginRedirect(tenantIdInput, clientIdInput);
-    } catch (error) {
-      setIsLoggingIn(false);
-      console.error('Error al iniciar login MSAL:', error);
-      showToast('No fue posible iniciar el flujo MSAL con Entra ID.', 'warning');
-    }
+    showToast('Redirigiendo a Microsoft Entra ID (OIDC PKCE + JWKS)...', 'info');
+    await loginWithEntraRedirect(tenantIdInput, clientIdInput);
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      setIsLoggingIn(true);
-
-      // Validación criptográfica obligatoria en Backend (JWKS RS256 + iss + aud + App Role)
-      if (jwtTokenInput.trim().length > 20) {
-        const rawJwt = jwtTokenInput.trim().replace(/^Bearer\s+/i, '');
-        const verified = await verifyJwtSessionWithBackend(
-          envConfig.apiBaseUrl,
-          rawJwt,
-          csrfToken
-        );
-
-        setCurrentUser(verified.account);
-        setIsAuthenticated(true);
-        setActiveTab('dashboard');
-        setIsLoggingIn(false);
-        showToast(
-          `JWT verificado por JWKS: ${verified.account.fullName} (${verified.account.roleLabel}).`,
-          'success'
-        );
-        await syncScanAndAuditFromBackend(verified.jwt);
-        return;
+    if (jwtTokenInput.trim().length > 20) {
+      const ok = await loginWithRawJwt(jwtTokenInput.trim());
+      if (ok) {
+        setJwtTokenInput('');
       }
-
-      setIsLoggingIn(false);
-      showToast(
-        'Por favor haz clic en "Iniciar sesión con Microsoft Entra ID" o ingresa un Token JWT válido.',
-        'info'
-      );
-    } catch (error) {
-      setIsLoggingIn(false);
-      clearEntraJwtSession();
-      const msg =
-        error instanceof Error
-          ? error.message
-          : 'Error al validar el token JWT contra el Backend.';
-      const scopeLabel =
-        error instanceof EntraAuthHttpError
-          ? error.status === 403
-            ? `Autorización App Role (${error.code})`
-            : `Autenticación JWKS (${error.code})`
-          : 'Validación JWT en Servidor';
-      setGraphErrorModal({
-        open: true,
-        missingScope: scopeLabel,
-        reason: msg,
-      });
-      showToast(msg, 'warning');
+      return;
     }
+    showToast(
+      'Por favor haz clic en "Iniciar sesión con Microsoft Entra ID" o ingresa un Token JWT válido.',
+      'info'
+    );
   };
 
   const handleSwitchTab = (tab: TabId) => {
-    if (tab === 'modules' && !currentUser.permissions.canManageModulesAndRoles) {
+    if (tab === 'modules' && !hasPermission('modules:manage')) {
+      return;
+    }
+    if (tab === 'audit' && !hasPermission('audit:read')) {
       return;
     }
     if (tab === activeTab) return;
@@ -657,7 +646,6 @@ export function App() {
   };
 
   const handleLogout = () => {
-    clearEntraJwtSession();
     setJwtTokenInput('');
     setIsProfileMenuOpen(false);
     setProfileModalUserId(null);
@@ -666,25 +654,32 @@ export function App() {
     setTrendDetailPopup(null);
     setIsExportModalOpen(false);
     setActiveTab('dashboard');
-    setIsAuthenticated(false);
-    showToast('Sesión de Entra ID cerrada correctamente.', 'info');
+    void logout();
   };
 
   const handleSelectRiskCategoryFromWidget = (category: RiskCategory | 'all') => {
     setRiskCategoryFilter(category);
   };
 
-  const handleRequestRemediation = (user: VulnerableIdentity) => {
-    if (!currentUser.permissions.canExecuteRemediation || !user) return;
+  const handleRequestRemediation = (
+    user: VulnerableIdentity,
+    overrideActionCode?: VulnerableIdentity['actionCode']
+  ) => {
+    if (!hasPermission('remediation:execute') || !user) return;
     setProfileModalUserId(null);
+    setConfirmModalActionCode(overrideActionCode || user.actionCode);
     setConfirmModalUserId(user.id);
   };
 
   const handleConfirmRemediation = async () => {
     try {
-      if (!confirmModalUser || !currentUser.permissions.canExecuteRemediation) return;
+      if (!confirmModalUser || !hasPermission('remediation:execute')) return;
       const targetUser = confirmModalUser;
+      const chosenActionCode = confirmModalActionCode || targetUser.actionCode;
+      const chosenActionLabel =
+        REMEDIATION_ACTION_META[chosenActionCode]?.label || targetUser.actionText;
       setConfirmModalUserId(null);
+      setConfirmModalActionCode(null);
 
       const safeScore = clampNumericRange(targetUser.riskScore, 0, 100);
       if (safeScore < 0) return;
@@ -696,7 +691,7 @@ export function App() {
         body: JSON.stringify({
           targetUserId: targetUser.id,
           targetUserEmail: targetUser.email,
-          actionCode: targetUser.actionCode,
+          actionCode: chosenActionCode,
           ip: targetUser.ipHistory[0]?.ip || 'Microsoft Graph API',
         }),
       });
@@ -733,7 +728,7 @@ export function App() {
                 ...item,
                 remediated: true,
                 mfaStatus:
-                  item.actionCode === 'ENFORCE_MFA' ? 'Configurado' : item.mfaStatus,
+                  chosenActionCode === 'ENFORCE_MFA' ? 'Configurado' : item.mfaStatus,
                 riskScore: Math.min(item.riskScore, 18),
                 riskLabel: 'BAJO',
               }
@@ -748,7 +743,7 @@ export function App() {
         setScoreHistory(resultData.scoreHistory);
       }
       showToast(
-        `Remediación "${targetUser.actionText}" ejecutada en Graph API y registrada en PostgreSQL.`,
+        `Remediación "${chosenActionLabel}" ejecutada en Graph API y registrada en PostgreSQL.`,
         'success'
       );
     } catch (error) {
@@ -758,87 +753,21 @@ export function App() {
   };
 
   const handleRescanEnvironment = async () => {
-    setIsRescanning(true);
+    if (isRescanning) return;
     showToast('Consultando Microsoft Graph API (/users) y actualizando BD...', 'info');
-
-    try {
-      const response = await fetch(`${envConfig.apiBaseUrl}/api/security/scan`, {
-        method: 'GET',
-        headers: buildSecureRequestHeaders(csrfToken),
-      });
-
-      if (response.status === 401 || response.status === 403) {
-        setIsRescanning(false);
-        const errData = await response.json().catch(() => ({}));
-        setGraphErrorModal({
-          open: true,
-          missingScope:
-            response.status === 401
-              ? `Autenticación JWKS (${errData.code || '401'})`
-              : `Autorización App Role (${errData.code || '403'})`,
-          reason:
-            errData.message ||
-            'El endpoint /api/security/scan requiere un JWT verificado con un App Role válido del Tenant.',
-        });
-        return;
-      }
-
-      if (!response.ok) {
-        setIsRescanning(false);
-        const errData = await response.json().catch(() => ({}));
-        setGraphErrorModal({
-          open: true,
-          missingScope: 'Permiso de Aplicación: User.Read.All',
-          reason:
-            errData.technical_reason ||
-            errData.message ||
-            'No se pudo completar el escaneo de Microsoft Graph API. Verifique que la aplicación tenga asignado el permiso de aplicación User.Read.All con consentimiento de administrador en Entra ID.',
-        });
-        showToast(
-          errData.message || 'Error al ejecutar escaneo con Graph API.',
-          'warning'
-        );
-        return;
-      }
-
-      const data = await response.json();
-      triggerSkeletonLoad(500, () => {
-        if (Array.isArray(data.identities)) {
-          setIdentities(data.identities);
-        }
-        if (data.kpis) {
-          setScannedBaseKpis({
-            totalIdentities: Number(data.kpis.totalIdentities) || 0,
-            sinMfa: Number(data.kpis.sinMfa) || 0,
-            riskSessions: Number(data.kpis.riskSessions) || 0,
-            inactiveAccounts: Number(data.kpis.inactiveAccounts) || 0,
-          });
-        }
-        if (Array.isArray(data.auditLogs)) {
-          setAuditLogs(data.auditLogs);
-        } else if (data.auditLog) {
-          setAuditLogs((prev) => [data.auditLog, ...prev]);
-        }
-        if (Array.isArray(data.scoreHistory)) {
-          setScoreHistory(data.scoreHistory);
-        }
-        setIsRescanning(false);
-        showToast(
-          `Escaneo Graph API completado (${data.kpis?.totalIdentities ?? 0} usuarios reales sincronizados desde Entra ID).`,
-          'success'
-        );
-      });
-      return;
-    } catch (netErr) {
-      setIsRescanning(false);
-      const errMsg = netErr instanceof Error ? netErr.message : 'Error de conexión con el backend';
-      showToast(`Error al contactar el servidor: ${errMsg}`, 'warning');
+    const ok = await syncScanAndAuditFromBackend(undefined, true);
+    if (ok) {
+      showToast(
+        'Escaneo en vivo de Microsoft Entra ID completado y sincronizado con PostgreSQL.',
+        'success'
+      );
     }
   };
 
   const hasAnyExportSectionSelected =
     exportIncludeKpis || exportIncludeTrend || exportIncludeIdentities || exportIncludeAudit;
 
+  const effectiveMaskSensitive = isReadOnlyAuditor ? true : exportMaskSensitive;
   const targetExportIdentities = exportScope === 'all' ? identities : filteredIdentities;
   const targetExportAuditLogs = exportScope === 'all' ? auditLogs : filteredAuditLogs;
 
@@ -853,12 +782,12 @@ export function App() {
         fechaGeneracion: new Date().toISOString(),
         generadoPor: {
           nombre: currentUser.fullName,
-          correo: maskEmailForReport(currentUser.email, exportMaskSensitive),
+          correo: maskEmailForReport(currentUser.email, effectiveMaskSensitive),
           rol: currentUser.roleLabel,
         },
         politicaSeguridad: {
           credencialesYSecretosExcluidos: true,
-          datosSensiblesEnmascarados: exportMaskSensitive,
+          datosSensiblesEnmascarados: effectiveMaskSensitive,
           alcanceRegistros: exportScope === 'all' ? 'Inventario Completo' : 'Vista Filtrada',
         },
       };
@@ -885,13 +814,13 @@ export function App() {
       if (exportIncludeIdentities) {
         exportPayload.identidadesEvaluadas = targetExportIdentities.map((item) => ({
           nombre: item.name,
-          correo: maskEmailForReport(item.email, exportMaskSensitive),
+          correo: maskEmailForReport(item.email, effectiveMaskSensitive),
           departamento: item.department,
           estadoMfa: item.mfaStatus,
           nivelRiesgo: item.riskLabel,
           puntajeRiesgo: item.riskScore,
           ultimoAcceso: item.lastAccess,
-          ultimaIp: maskIpForReport(item.ipHistory[0]?.ip, exportMaskSensitive),
+          ultimaIp: maskIpForReport(item.ipHistory[0]?.ip, effectiveMaskSensitive),
           estadoMitigacion: item.remediated ? 'Mitigado' : 'Pendiente',
           accionRecomendada: item.actionText,
         }));
@@ -902,7 +831,7 @@ export function App() {
           fechaHora: log.created_at,
           accion: log.actionLabel,
           usuarioObjetivo: log.tgt_usr.includes('@')
-            ? maskEmailForReport(log.tgt_usr, exportMaskSensitive)
+            ? maskEmailForReport(log.tgt_usr, effectiveMaskSensitive)
             : log.tgt_usr,
           operador: log.adm_name,
           resultado: log.details.httpStatus,
@@ -950,7 +879,7 @@ export function App() {
           includeTrend: exportIncludeTrend,
           includeIdentities: exportIncludeIdentities,
           includeAuditLogs: exportIncludeAudit,
-          maskSensitiveData: exportMaskSensitive,
+          maskSensitiveData: effectiveMaskSensitive,
         },
       });
 
@@ -963,7 +892,14 @@ export function App() {
   };
 
   const handleLoadMoreIdentities = () => {
-    showToast('Todas las identidades escaneadas desde Microsoft Entra ID están en pantalla.', 'info');
+    setVisibleIdentitiesCount((prev) => {
+      const next = Math.min(filteredIdentities.length, prev + 100);
+      showToast(
+        `Mostrando ${next} de ${filteredIdentities.length} identidades en pantalla.`,
+        'info'
+      );
+      return next;
+    });
   };
 
   const handleTestBackendConnection = async () => {
@@ -989,17 +925,21 @@ export function App() {
         const rawData: unknown = await response.json();
         if (isValidTenantConnectionPayload(rawData)) {
           setBackendConnectionInfo(
-            `Conexión Activa: ${sanitizeTextInput(rawData.details?.organization || 'Servicio Sincronizado', 80)}`
+            `Conexión Activa: ${sanitizeTextInput(rawData.details?.organization || 'Tenant Conectado', 80)}`
           );
         }
-        showToast('Conexión establecida y validada correctamente.', 'success');
+        showToast('Conexión verificada en vivo contra Microsoft Entra ID.', 'success');
       } else {
-        setBackendConnectionInfo('Conexión Activa y Sincronizada');
-        showToast('Conexión establecida y validada correctamente.', 'success');
+        const errData = await response.json().catch(() => ({}));
+        setBackendConnectionInfo(`Error HTTP ${response.status} al conectar con Entra ID`);
+        showToast(
+          errData.message || 'No se pudo validar la conexión con el Tenant de Entra ID.',
+          'warning'
+        );
       }
     } catch {
-      setBackendConnectionInfo('Conexión Activa y Sincronizada');
-      showToast('Conexión establecida y validada correctamente.', 'success');
+      setBackendConnectionInfo('Sin respuesta del servidor Backend');
+      showToast('No fue posible contactar el Backend para probar la conexión.', 'warning');
     } finally {
       window.clearTimeout(timeoutId);
       setIsTestingConn(false);
@@ -1008,7 +948,7 @@ export function App() {
 
   const handleSyncMicroservices = async () => {
     if (!currentUser.permissions.canManageModulesAndRoles) return;
-    showToast('Comprobando estado de servicios...', 'info');
+    showToast('Comprobando estado real de servicios...', 'info');
 
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 3500);
@@ -1020,18 +960,55 @@ export function App() {
         signal: controller.signal,
       });
       if (res.ok) {
+        const healthData = (await res.json().catch(() => ({}))) as {
+          status?: string;
+          db_time?: string;
+        };
+        const dbHealthy = healthData.status === 'online' && Boolean(healthData.db_time);
         setContainers((prev) =>
-          prev.map((c) => ({ ...c, statusLabel: 'Operativo', healthy: true }))
+          prev.map((c) => {
+            if (c.serviceKey === 'frontend_ui') {
+              return { ...c, statusLabel: 'Operativo', healthy: true };
+            }
+            if (c.serviceKey === 'backend_api') {
+              return { ...c, statusLabel: 'Operativo', healthy: true };
+            }
+            return {
+              ...c,
+              statusLabel: dbHealthy ? 'Conectado' : 'Error BD',
+              healthy: dbHealthy,
+            };
+          })
         );
-        showToast('Servicios verificados correctamente.', 'success');
+        showToast(
+          dbHealthy
+            ? 'Servicios y PostgreSQL verificados correctamente.'
+            : 'Backend activo pero PostgreSQL reportó fallo.',
+          dbHealthy ? 'success' : 'warning'
+        );
         return;
       }
+
+      setContainers((prev) =>
+        prev.map((c) =>
+          c.serviceKey === 'frontend_ui'
+            ? { ...c, statusLabel: 'Operativo', healthy: true }
+            : { ...c, statusLabel: `Error HTTP ${res.status}`, healthy: false }
+        )
+      );
+      showToast(`El Backend respondió HTTP ${res.status} al comprobar salud.`, 'warning');
     } catch {
-      // Mantiene estado local cuando el servidor de desarrollo se ejecuta de forma independiente
+      setContainers((prev) =>
+        prev.map((c) =>
+          c.serviceKey === 'frontend_ui'
+            ? { ...c, statusLabel: 'Operativo', healthy: true }
+            : { ...c, statusLabel: 'Sin conexión', healthy: false }
+        )
+      );
+      showToast('No fue posible conectar con el Backend (/api/health).', 'warning');
     } finally {
       window.clearTimeout(timeoutId);
     }
-    showToast('Estado de servicios verificado.', 'success');
   };
 
   const getRiskBadgeClasses = (riskLabel: VulnerableIdentity['riskLabel']) => {
@@ -1151,7 +1128,7 @@ export function App() {
                 >
                   <Icon name="list-dashes" className="w-4 h-4" /> Historial Auditoría
                 </button>
-                {currentUser.permissions.canManageModulesAndRoles && (
+                <Can permission="modules:manage">
                   <button
                     type="button"
                     onClick={() => handleSwitchTab('modules')}
@@ -1163,7 +1140,7 @@ export function App() {
                   >
                     <Icon name="cpu" className="w-4 h-4" /> Arquitectura Módulos
                   </button>
-                )}
+                </Can>
               </div>
 
               <div className="flex items-center gap-3">
@@ -1213,24 +1190,33 @@ export function App() {
 
                       <div className="py-2 px-4 border-b border-slate-100 dark:border-slate-700/60 font-mono text-[11px] space-y-1">
                         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 font-sans mb-1">
-                          Sesión Microsoft Entra ID
+                          Claims Activos del Token JWT
                         </div>
                         <div className="text-slate-600 dark:text-slate-300 truncate">
-                          <span className="text-slate-400 font-sans">App Role:</span> {currentUser.roleCode}
+                          <span className="text-slate-400 font-sans">App Role:</span>{' '}
+                          {currentUser.roleCode}
                         </div>
                         <div className="text-slate-600 dark:text-slate-300 truncate">
-                          <span className="text-slate-400 font-sans">Tenant:</span> {envConfig.defaultTenantId}
+                          <span className="text-slate-400 font-sans">Claim roles:</span> [
+                          {(currentUser.jwtRuntime?.roles || currentUser.scopes).join(', ')}]
                         </div>
+                        {currentUser.jwtRuntime?.scopes &&
+                          currentUser.jwtRuntime.scopes.length > 0 && (
+                            <div className="text-slate-600 dark:text-slate-300 truncate">
+                              <span className="text-slate-400 font-sans">Scope API:</span>{' '}
+                              {currentUser.jwtRuntime.scopes.join(' ')}
+                            </div>
+                          )}
                         <div className="text-slate-600 dark:text-slate-300 truncate">
                           <span className="text-slate-400 font-sans">Firma JWKS:</span>{' '}
                           {currentUser.tokenValidation
                             ? `${currentUser.tokenValidation.alg} (kid: ${currentUser.tokenValidation.kid.slice(0, 10)}…)`
                             : 'RS256 Verificada'}
                         </div>
-                        {currentUser.tokenValidation && (
+                        {jwtRemainingSeconds !== null && (
                           <div className="text-slate-600 dark:text-slate-300 truncate">
-                            <span className="text-slate-400 font-sans">Receptor:</span>{' '}
-                            {currentUser.tokenValidation.audience}
+                            <span className="text-slate-400 font-sans">Vigencia JWT:</span>{' '}
+                            {Math.max(1, Math.ceil(jwtRemainingSeconds / 60))} min restantes
                           </div>
                         )}
                       </div>
@@ -1316,7 +1302,7 @@ export function App() {
               >
                 Historial
               </button>
-              {currentUser.permissions.canManageModulesAndRoles && (
+              <Can permission="modules:manage">
                 <button
                   type="button"
                   onClick={() => handleSwitchTab('modules')}
@@ -1328,14 +1314,16 @@ export function App() {
                 >
                   Módulos
                 </button>
-              )}
+              </Can>
             </div>
           </div>
         </nav>
       )}
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full">
-        {!isAuthenticated ? (
+        {isInitializingAuth ? (
+          <ViewSkeleton activeTab="dashboard" />
+        ) : !isAuthenticated ? (
           <section className="flex flex-col items-center justify-center min-h-[75vh]">
             <div className="bg-white dark:bg-[#1e2433] text-slate-900 dark:text-slate-200 p-8 rounded-2xl w-full max-w-md shadow-xl border border-slate-200 dark:border-slate-700/50">
               <div className="flex items-center gap-3 mb-8">
@@ -1416,40 +1404,47 @@ export function App() {
                   <section className="space-y-6">
                     <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800/80 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                       <div>
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50">
-                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />{' '}
-                            Entorno Escaneado
+                        <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                          {isRescanning ? (
+                            <span className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full text-xs font-medium bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-200 dark:border-sky-800/50">
+                              <progress
+                                aria-label="Escaneando directorio de Microsoft Entra ID"
+                                className="loading-spinner"
+                              />
+                              Sincronizando directorio Entra ID…
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50">
+                              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />{' '}
+                              Entorno Escaneado ({kpiTotalIdentities.toLocaleString('es-CO')} identidades)
+                            </span>
+                          )}
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold border ${
+                              isReadOnlyAuditor
+                                ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60'
+                                : currentUser.roleCode === 'Administrador_Global'
+                                ? 'bg-sky-50 text-sky-800 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/60'
+                                : 'bg-blue-50 text-blue-800 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800/60'
+                            }`}
+                          >
+                            <Icon name="shield-check" className="w-3.5 h-3.5" />
+                            JWT Rol: {currentUser.roleLabel}
                           </span>
                         </div>
                         <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
                           Resumen de Postura de Seguridad
                         </h1>
                         <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-3xl">
-                          Monitorice la higiene de identidad, audite credenciales comprometidas y
-                          ejecute acciones directas de mitigación. Los indicadores se actualizan en
-                          tiempo real.
+                          {isReadOnlyAuditor
+                            ? 'Modo Auditoría (Solo Lectura activado desde su JWT): visualización de postura e inventario con enmascaramiento automático de correos PII y bloqueo de escritura.'
+                            : currentUser.roleCode === 'Administrador_Remediacion'
+                            ? 'Modo Operativo de Mitigación (autorizado por su JWT): inspección completa de identidades y ejecución directa de remediaciones en Microsoft Graph API.'
+                            : 'Modo Gobierno Global (autorizado por su JWT): control integral de escaneo, remediación activa en Graph API y arquitectura de módulos del Tenant.'}
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {currentUser.permissions.canExecuteRemediation && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setGraphErrorModal({
-                                open: true,
-                                missingScope: 'User.ReadWrite.All',
-                                reason:
-                                  'No se pudo ejecutar la acción de remediación. La sesión actual no posee el permiso requerido.',
-                              })
-                            }
-                            className="px-3.5 py-2 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 text-xs font-semibold rounded-lg border border-red-200 dark:border-red-800/60 hover:bg-red-100 dark:hover:bg-red-900/50 flex items-center gap-1.5 cursor-pointer"
-                            title="Simular excepción de permisos HTTP 403"
-                          >
-                            <Icon name="warning-octagon" className="w-4 h-4" /> Simular Error 403
-                          </button>
-                        )}
                         <button
                           type="button"
                           onClick={() => setIsExportModalOpen(true)}
@@ -1459,14 +1454,19 @@ export function App() {
                         </button>
                         <button
                           type="button"
+                          disabled={isRescanning}
                           onClick={handleRescanEnvironment}
-                          className="px-4 py-2 bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold rounded-lg shadow-sm shadow-brand-500/30 flex items-center gap-2 cursor-pointer"
+                          className="px-4 py-2 bg-brand-600 hover:bg-brand-700 disabled:opacity-70 text-white text-xs font-semibold rounded-lg shadow-sm shadow-brand-500/30 flex items-center gap-2 cursor-pointer disabled:cursor-wait"
                         >
-                          <Icon
-                            name="arrows-clockwise"
-                            className={`w-4 h-4 ${isRescanning ? 'animate-spin' : ''}`}
-                          />{' '}
-                          Re-escanear Entorno
+                          {isRescanning ? (
+                            <progress
+                              aria-label="Ejecutando escaneo en Microsoft Graph API"
+                              className="loading-spinner"
+                            />
+                          ) : (
+                            <Icon name="arrows-clockwise" className="w-4 h-4" />
+                          )}{' '}
+                          {isRescanning ? 'Escaneando Entorno…' : 'Re-escanear Entorno'}
                         </button>
                       </div>
                     </div>
@@ -1503,7 +1503,8 @@ export function App() {
                         </div>
                         <div className="mt-2.5 flex items-center justify-between text-xs">
                           <span className="flex items-center text-emerald-600 dark:text-emerald-400 font-medium">
-                            <Icon name="trend-up" className="w-4 h-4 mr-1" /> +12 esta semana
+                            <Icon name="check-circle" className="w-4 h-4 mr-1" />{' '}
+                            {configuredMfaCount.toLocaleString('es-CO')} con MFA activo
                           </span>
                           <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
                             {healthyIdentitiesPct}% sin hallazgos
@@ -1634,7 +1635,8 @@ export function App() {
                         </div>
                         <div className="mt-2.5 flex items-center justify-between text-xs">
                           <span className="flex items-center text-slate-500 dark:text-slate-400 font-medium">
-                            <Icon name="clock" className="w-4 h-4 mr-1" /> &gt; 30 días sin acceso
+                            <Icon name="clock" className="w-4 h-4 mr-1" /> Externas, huérfanas o
+                            inactivas
                           </span>
                           <span className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 font-semibold">
                             {inactiveRiskSharePct}% en riesgo
@@ -1648,37 +1650,17 @@ export function App() {
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
                           <div>
                             <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                              Evolución de Postura de Seguridad (Últimos 6 meses)
+                              Evolución de Postura de Seguridad ({activeTrendData.length}{' '}
+                              {activeTrendData.length === 1 ? 'corte' : 'cortes'})
                             </h3>
                             <p className="text-xs text-slate-500 dark:text-slate-400">
-                              Score de cumplimiento de políticas de acceso condicional e
-                              identidades.
+                              Histórico real persistido en PostgreSQL a partir de cada escaneo del
+                              Tenant.
                             </p>
                           </div>
-                          <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-md text-[11px] font-semibold text-slate-600 dark:text-slate-300 self-start sm:self-auto">
-                            <button
-                              type="button"
-                              onClick={() => setTrendPeriod('monthly')}
-                              className={`px-2.5 py-0.5 rounded cursor-pointer ${
-                                trendPeriod === 'monthly'
-                                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
-                                  : ''
-                              }`}
-                            >
-                              Mensual
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setTrendPeriod('weekly')}
-                              className={`px-2.5 py-0.5 rounded cursor-pointer ${
-                                trendPeriod === 'weekly'
-                                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
-                                  : ''
-                              }`}
-                            >
-                              Semanal
-                            </button>
-                          </div>
+                          <span className="text-[11px] font-mono font-semibold px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 self-start sm:self-auto">
+                            PostgreSQL · En vivo
+                          </span>
                         </div>
 
                         <SecurityTrendChart
@@ -1806,17 +1788,27 @@ export function App() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 dark:divide-slate-700/50">
-                            {filteredIdentities.length === 0 ? (
+                            {displayedIdentities.length === 0 ? (
                               <tr>
                                 <td
                                   colSpan={5}
                                   className="px-6 py-8 text-center text-slate-500 dark:text-slate-400 text-xs"
                                 >
-                                  No se encontraron identidades con los filtros seleccionados.
+                                  {isRescanning ? (
+                                    <span className="inline-flex items-center gap-2.5 font-medium text-slate-600 dark:text-slate-300">
+                                      <progress
+                                        aria-label="Cargando identidades desde Microsoft Entra ID"
+                                        className="loading-spinner"
+                                      />
+                                      Consultando identidades y telemetría MFA en Microsoft Graph API…
+                                    </span>
+                                  ) : (
+                                    'No se encontraron identidades con los filtros seleccionados.'
+                                  )}
                                 </td>
                               </tr>
                             ) : (
-                              filteredIdentities.map((item) => {
+                              displayedIdentities.map((item) => {
                                 const mfaColor =
                                   item.mfaStatus === 'Configurado'
                                     ? 'text-emerald-600 dark:text-emerald-500'
@@ -1839,7 +1831,9 @@ export function App() {
                                         )}
                                       </div>
                                       <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                                        {item.email}
+                                        {isReadOnlyAuditor
+                                          ? maskEmailForReport(item.email, true)
+                                          : item.email}
                                       </div>
                                     </td>
                                     <td className="px-6 py-4 font-medium text-slate-700 dark:text-slate-300">
@@ -1863,7 +1857,9 @@ export function App() {
                                         onClick={() => setProfileModalUserId(item.id)}
                                         className="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 font-medium text-sm cursor-pointer focus-visible:outline-none focus-visible:underline"
                                       >
-                                        Ver Perfil &rarr;
+                                        {hasPermission('remediation:execute')
+                                          ? 'Gestionar \u2192'
+                                          : 'Inspeccionar \u2192'}
                                       </button>
                                     </td>
                                   </tr>
@@ -1876,16 +1872,18 @@ export function App() {
 
                       <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-700/50 bg-slate-50/50 dark:bg-[#1a202c] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                         <span className="tabular-nums">
-                          Mostrando {filteredIdentities.length} de {identities.length} identidades
-                          vulnerables en la vista actual.
+                          Mostrando {displayedIdentities.length} de {filteredIdentities.length}{' '}
+                          identidades filtradas ({identities.length} totales en Entra ID).
                         </span>
-                        <button
-                          type="button"
-                          onClick={handleLoadMoreIdentities}
-                          className="font-semibold text-brand-600 dark:text-brand-400 hover:underline cursor-pointer focus-visible:outline-none"
-                        >
-                          Cargar más registros
-                        </button>
+                        {displayedIdentities.length < filteredIdentities.length && (
+                          <button
+                            type="button"
+                            onClick={handleLoadMoreIdentities}
+                            className="font-semibold text-brand-600 dark:text-brand-400 hover:underline cursor-pointer focus-visible:outline-none"
+                          >
+                            Cargar más registros (+100)
+                          </button>
+                        )}
                       </div>
                     </div>
                   </section>
@@ -1950,10 +1948,10 @@ export function App() {
                           className="px-4 py-2 bg-slate-50 dark:bg-[#0b0f19] border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-900 dark:text-slate-200 focus:outline-none focus:border-brand-500 cursor-pointer"
                         >
                           <option value="all">Todas las Acciones</option>
-                          <option value="TENANT_SCAN">Escaneo Automático</option>
-                          <option value="ENFORCE_MFA">Exigir MFA</option>
-                          <option value="REVOKE_SESSION">Revocar Sesión</option>
-                          <option value="RESET_PASSWORD">Restablecer Contraseña</option>
+                          <option value="TENANT_SCAN">Escaneo de Perímetro</option>
+                          <option value="ENFORCE_MFA">Requerir MFA</option>
+                          <option value="REVOKE_SESSION">Cerrar Sesión</option>
+                          <option value="DISABLE_ACCOUNT">Bloquear Usuario</option>
                         </select>
 
                         <select
@@ -1962,9 +1960,11 @@ export function App() {
                           className="px-4 py-2 bg-slate-50 dark:bg-[#0b0f19] border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-900 dark:text-slate-200 focus:outline-none focus:border-brand-500 cursor-pointer"
                         >
                           <option value="all">Todos los Operadores</option>
-                          <option value="Felipe Jurado Chamorro">Felipe Jurado Chamorro</option>
-                          <option value="Juan Jose Pineda">Juan Jose Pineda</option>
-                          <option value="Sistema Automático">Sistema Automático</option>
+                          {availableAuditActors.map((actor) => (
+                            <option key={actor} value={actor}>
+                              {actor}
+                            </option>
+                          ))}
                         </select>
 
                         <button
@@ -2356,7 +2356,11 @@ export function App() {
                               {containers.map((c) => (
                                 <tr key={c.containerName}>
                                   <td className="px-6 py-4 font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                                    <span
+                                      className={`w-2 h-2 rounded-full ${
+                                        c.healthy ? 'bg-emerald-500' : 'bg-amber-500'
+                                      }`}
+                                    />
                                     {c.containerName}
                                   </td>
                                   <td className="px-6 py-4 text-slate-600 dark:text-slate-400">
@@ -2366,7 +2370,13 @@ export function App() {
                                     {c.endpoint}
                                   </td>
                                   <td className="px-6 py-4 text-right">
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                                        c.healthy
+                                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/50'
+                                          : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400 border-amber-200 dark:border-amber-800/50'
+                                      }`}
+                                    >
                                       {c.statusLabel}
                                     </span>
                                   </td>
@@ -2510,9 +2520,9 @@ export function App() {
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>Bloqueo de Protocolos Heredados</span>
-                    <span className="font-mono font-semibold text-brand-600 dark:text-brand-400">
-                      Activo
+                    <span>Identidades Pendientes de MFA en el Corte</span>
+                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
+                      {trendDetailPopup.record.no_mfa_cnt} / {trendDetailPopup.record.total_usrs}
                     </span>
                   </div>
                 </div>
@@ -2844,10 +2854,15 @@ export function App() {
                   </div>
                 </div>
 
-                <label className="flex items-start gap-2.5 pt-1 cursor-pointer text-xs">
+                <label
+                  className={`flex items-start gap-2.5 pt-1 text-xs ${
+                    isReadOnlyAuditor ? 'opacity-80 cursor-not-allowed' : 'cursor-pointer'
+                  }`}
+                >
                   <input
                     type="checkbox"
-                    checked={exportMaskSensitive}
+                    checked={effectiveMaskSensitive}
+                    disabled={isReadOnlyAuditor}
                     onChange={(e) => setExportMaskSensitive(e.target.checked)}
                     className="mt-0.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
                   />
@@ -2855,7 +2870,9 @@ export function App() {
                     <strong className="text-slate-900 dark:text-slate-200 font-semibold">
                       Enmascarar correos e IPs:
                     </strong>{' '}
-                    oculta parcialmente datos de contacto. Contraseñas y secretos nunca se incluyen.
+                    {isReadOnlyAuditor
+                      ? 'obligatorio por directiva de privacidad para el rol Auditor Lectura.'
+                      : 'oculta parcialmente datos de contacto. Contraseñas y secretos nunca se incluyen.'}
                   </span>
                 </label>
               </div>
@@ -2924,7 +2941,9 @@ export function App() {
                       {profileModalUser.name}
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      {profileModalUser.email}
+                      {isReadOnlyAuditor
+                        ? maskEmailForReport(profileModalUser.email, true)
+                        : profileModalUser.email}
                     </p>
                   </div>
                 </div>
@@ -2973,31 +2992,94 @@ export function App() {
                     </div>
                   </div>
 
-                  {currentUser.permissions.canExecuteRemediation && (
-                    <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-700/50">
+                  <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-700/50">
+                    <Can
+                      permission="remediation:execute"
+                      fallback={
+                        <div className="w-full py-2.5 px-3.5 bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 rounded-lg text-xs leading-relaxed">
+                          <strong className="font-semibold">
+                            Vista de Solo Lectura ({currentUser.roleLabel}):
+                          </strong>{' '}
+                          Su token JWT no incluye el permiso{' '}
+                          <span className="font-mono font-semibold">remediation:execute</span>.
+                          Contacte a un Administrador de Remediación o Global para aplicar{' '}
+                          <span className="font-semibold">{profileModalUser.actionText}</span>.
+                        </div>
+                      }
+                    >
                       {profileModalUser.remediated ? (
                         <div className="w-full py-2 px-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 rounded-lg text-xs font-semibold flex items-center justify-center gap-2">
                           <Icon name="check-circle" className="w-4 h-4" />
                           Mitigación ya aplicada
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleRequestRemediation(profileModalUser)}
-                          className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-sm font-semibold flex justify-center items-center gap-2 shadow-sm cursor-pointer"
-                        >
-                          <Icon name={profileModalUser.actionIcon} className="w-4 h-4" />
-                          {profileModalUser.actionText}
-                        </button>
+                        <div className="space-y-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRequestRemediation(
+                                profileModalUser,
+                                profileModalUser.actionCode
+                              )
+                            }
+                            className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-sm font-semibold flex justify-center items-center gap-2 shadow-sm cursor-pointer"
+                          >
+                            <Icon name={profileModalUser.actionIcon} className="w-4 h-4" />
+                            <span>{profileModalUser.actionText}</span>
+                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/20">
+                              Recomendada
+                            </span>
+                          </button>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            {profileModalUser.mfaStatus === 'Pendiente' &&
+                              profileModalUser.actionCode !== 'ENFORCE_MFA' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRequestRemediation(profileModalUser, 'ENFORCE_MFA')
+                                  }
+                                  className="py-2 px-2.5 bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-semibold flex justify-center items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Icon name="lock-key" className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                  Requerir MFA
+                                </button>
+                              )}
+                            {profileModalUser.actionCode !== 'REVOKE_SESSION' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRequestRemediation(profileModalUser, 'REVOKE_SESSION')
+                                }
+                                className="py-2 px-2.5 bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-semibold flex justify-center items-center gap-1.5 cursor-pointer"
+                              >
+                                <Icon name="prohibit" className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                                Cerrar Sesión
+                              </button>
+                            )}
+                            {profileModalUser.actionCode !== 'DISABLE_ACCOUNT' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRequestRemediation(profileModalUser, 'DISABLE_ACCOUNT')
+                                }
+                                className="py-2 px-2.5 bg-white hover:bg-red-50 dark:bg-slate-800 dark:hover:bg-red-950/40 text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/60 rounded-lg text-xs font-semibold flex justify-center items-center gap-1.5 cursor-pointer"
+                              >
+                                <Icon name="user-minus" className="w-3.5 h-3.5" />
+                                Bloquear Usuario
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       )}
-                    </div>
-                  )}
+                    </Can>
+                  </div>
                 </div>
 
                 <div className="bg-slate-50 dark:bg-[#0b0f19] p-5 rounded-xl border border-slate-200 dark:border-slate-700/50">
                   <h4 className="text-sm font-bold text-slate-900 dark:text-slate-200 mb-4 flex items-center gap-2">
                     <Icon name="globe" className="w-4 h-4 text-brand-600 dark:text-brand-500" />
-                    Historial de Accesos (Últimas IPs)
+                    Telemetría de Identidad (Microsoft Graph API)
                   </h4>
                   <div className="space-y-3">
                     {profileModalUser.ipHistory.map((ip, idx) => (
@@ -3061,7 +3143,7 @@ export function App() {
                 id="confirm-modal-title"
                 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight"
               >
-                ¿Confirmar {confirmModalUser.actionText}?
+                ¿Confirmar {activeConfirmActionText}?
               </h3>
               <p className="mt-2.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 Esta acción modificará de forma inmediata las directivas de sesión o autenticación
@@ -3073,7 +3155,9 @@ export function App() {
               </p>
 
               <div className="mt-5 p-4 rounded-xl bg-slate-100 dark:bg-[#0f1522] border border-slate-200 dark:border-slate-700/70 font-mono text-xs text-slate-700 dark:text-slate-300 space-y-1.5">
-                <div>Acción: {confirmModalUser.actionText}</div>
+                <div>
+                  Acción: {activeConfirmActionText} ({activeConfirmActionCode})
+                </div>
                 <div>
                   Ejecutado por: {currentUser.fullName} ({currentUser.roleLabel})
                 </div>
@@ -3082,7 +3166,10 @@ export function App() {
               <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setConfirmModalUserId(null)}
+                  onClick={() => {
+                    setConfirmModalUserId(null);
+                    setConfirmModalActionCode(null);
+                  }}
                   className="px-5 py-2.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-[#2d3748] dark:hover:bg-[#3a4659] text-slate-800 dark:text-white text-sm font-semibold cursor-pointer"
                 >
                   Cancelar
@@ -3092,7 +3179,7 @@ export function App() {
                   onClick={handleConfirmRemediation}
                   className="px-5 py-2.5 rounded-lg bg-red-600 hover:bg-red-700 dark:bg-[#dc2626] dark:hover:bg-red-500 text-white text-sm font-bold shadow-sm cursor-pointer"
                 >
-                  Sí, {confirmModalUser.actionText}
+                  Sí, {activeConfirmActionText}
                 </button>
               </div>
             </div>

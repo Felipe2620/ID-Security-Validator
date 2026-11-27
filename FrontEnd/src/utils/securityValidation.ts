@@ -17,14 +17,10 @@ export function getSecurityEnvConfig(): SecurityEnvConfig {
         : 'http://localhost:5000';
 
     const rawTenantId =
-      typeof env.VITE_TENANT_ID === 'string' && env.VITE_TENANT_ID.trim().length > 0
-        ? env.VITE_TENANT_ID.trim()
-        : '4c87468f-a072-4e8e-a8ad-f04e3884f1cd';
+      typeof env.VITE_TENANT_ID === 'string' ? env.VITE_TENANT_ID.trim() : '';
 
     const rawClientId =
-      typeof env.VITE_CLIENT_ID === 'string' && env.VITE_CLIENT_ID.trim().length > 0
-        ? env.VITE_CLIENT_ID.trim()
-        : '81ebbc47-1df7-47b4-9368-21d7e8626dd7';
+      typeof env.VITE_CLIENT_ID === 'string' ? env.VITE_CLIENT_ID.trim() : '';
 
     return {
       apiBaseUrl: rawBaseUrl.replace(/\/+$/, ''),
@@ -35,8 +31,8 @@ export function getSecurityEnvConfig(): SecurityEnvConfig {
     console.error('Error al cargar variables de entorno del FrontEnd:', error);
     return {
       apiBaseUrl: 'http://localhost:5000',
-      defaultTenantId: '4c87468f-a072-4e8e-a8ad-f04e3884f1cd',
-      defaultClientId: '81ebbc47-1df7-47b4-9368-21d7e8626dd7',
+      defaultTenantId: '',
+      defaultClientId: '',
     };
   }
 }

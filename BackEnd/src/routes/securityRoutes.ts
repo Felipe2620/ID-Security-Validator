@@ -26,6 +26,15 @@ router.get('/auth/jwks-probe', authEndpointRateLimiter, probeLiveTenantJwks);
 //    Valida criptográficamente el access_token recibido contra JWKS antes de entregarlo.
 router.post('/auth/exchange-code', authEndpointRateLimiter, exchangeEntraAuthCode);
 
+// 1b. Cierre seguro de sesión instruyendo al navegador limpiar almacenamiento del origen (Clear-Site-Data)
+router.post('/auth/logout', authEndpointRateLimiter, (_req, res) => {
+  res.setHeader('Clear-Site-Data', '"cookies", "storage", "cache"');
+  return res.status(200).json({
+    status: 'success',
+    message: 'Sesión finalizada y almacenamiento de origen limpiado.',
+  });
+});
+
 // 2. Validación de sesión JWT (Middleware 1: Autenticación JWKS + Middleware 2: Autorización de App Role)
 router.get(
   '/auth/me',

@@ -11,6 +11,7 @@ import {
   getAllowedCorsOrigins,
 } from './middlewares/securityHardeningMiddleware';
 import { getDefaultEntraJwksVerifier } from './services/entraJwksVerifier';
+import { EntraGraphService } from './services/entraGraphService';
 import securityRoutes from './routes/securityRoutes';
 
 dotenv.config();
@@ -83,4 +84,5 @@ app.listen(Number(PORT), '0.0.0.0', () => {
     `🔐 Verificador JWKS activo | Issuer: ${jwksConfig.expectedIssuer} | Audiences: ${jwksConfig.expectedAudiences.join(', ')}`
   );
   console.log(`🛡️  Orígenes CORS permitidos: ${getAllowedCorsOrigins().join(', ')}`);
+  void EntraGraphService.warmUpDirectoryCache();
 });

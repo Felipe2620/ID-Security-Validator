@@ -34,6 +34,7 @@ services:
       - TENANT_ID=${TENANT_ID}
       - CLIENT_ID=${CLIENT_ID}
       - CLIENT_SECRET=${CLIENT_SECRET}
+      - AZURE_ISSUER=${AZURE_ISSUER}
     depends_on:
       postgres_db:
         condition: service_healthy
@@ -45,6 +46,10 @@ services:
     restart: always
     ports:
       - "3000:3000"
+    environment:
+      - VITE_API_BASE_URL=http://localhost:5000
+      - VITE_TENANT_ID=${TENANT_ID}
+      - VITE_CLIENT_ID=${CLIENT_ID}
     depends_on:
       - backend_api
 

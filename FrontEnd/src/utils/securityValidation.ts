@@ -19,12 +19,12 @@ export function getSecurityEnvConfig(): SecurityEnvConfig {
     const rawTenantId =
       typeof env.VITE_TENANT_ID === 'string' && env.VITE_TENANT_ID.trim().length > 0
         ? env.VITE_TENANT_ID.trim()
-        : 'tenant-id-env-placeholder';
+        : '4c87468f-a072-4e8e-a8ad-f04e3884f1cd';
 
     const rawClientId =
       typeof env.VITE_CLIENT_ID === 'string' && env.VITE_CLIENT_ID.trim().length > 0
         ? env.VITE_CLIENT_ID.trim()
-        : 'client-id-env-placeholder';
+        : '81ebbc47-1df7-47b4-9368-21d7e8626dd7';
 
     return {
       apiBaseUrl: rawBaseUrl.replace(/\/+$/, ''),
@@ -35,8 +35,8 @@ export function getSecurityEnvConfig(): SecurityEnvConfig {
     console.error('Error al cargar variables de entorno del FrontEnd:', error);
     return {
       apiBaseUrl: 'http://localhost:5000',
-      defaultTenantId: 'tenant-id-env-placeholder',
-      defaultClientId: 'client-id-env-placeholder',
+      defaultTenantId: '4c87468f-a072-4e8e-a8ad-f04e3884f1cd',
+      defaultClientId: '81ebbc47-1df7-47b4-9368-21d7e8626dd7',
     };
   }
 }
@@ -108,16 +108,35 @@ export function getOrCreateCsrfToken(): string {
   }
 }
 
-export function buildSecureRequestHeaders(csrfToken: string): HeadersInit {
+export function buildSecureRequestHeaders(
+  csrfToken: string,
+  explicitJwt?: string
+): HeadersInit {
   if (typeof csrfToken !== 'string' || csrfToken.trim().length === 0) {
     throw new Error('Token CSRF inválido al construir cabeceras de seguridad.');
   }
-  return {
+
+  let bearerJwt = explicitJwt?.trim() || '';
+  if (!bearerJwt) {
+    try {
+      bearerJwt = window.sessionStorage.getItem('ipv_entra_jwt')?.trim() || '';
+    } catch {
+      bearerJwt = '';
+    }
+  }
+
+  const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     'X-CSRF-Token': csrfToken.trim(),
   };
+
+  if (bearerJwt) {
+    headers.Authorization = `Bearer ${bearerJwt}`;
+  }
+
+  return headers;
 }
 
 export function isValidTenantConnectionPayload(

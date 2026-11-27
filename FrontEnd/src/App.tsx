@@ -3,13 +3,8 @@ import { SecurityTrendChart, VulnerabilityDonutChart } from './components/Charts
 import { Icon } from './components/Icons';
 import { ViewSkeleton } from './components/Skeletons';
 import {
-  EXTRA_GRAPH_IDENTITIES,
-  INITIAL_AUDIT_LOGS,
   INITIAL_CONTAINERS,
-  INITIAL_IDENTITIES,
-  MONTHLY_SEC_SCORE_HIST,
-  TEAM_ACCOUNTS,
-  WEEKLY_SEC_SCORE_HIST,
+  INITIAL_UNAUTHENTICATED_USER,
 } from './data/mockSecurityData';
 import type {
   AuditLogEntry,
@@ -31,10 +26,19 @@ import {
   getOrCreateCsrfToken,
   getSecurityEnvConfig,
   isValidClientOrTenantId,
-  isValidEmailUpn,
   isValidTenantConnectionPayload,
   sanitizeTextInput,
 } from './utils/securityValidation';
+import {
+  checkHasAdminClaim,
+  clearEntraJwtSession,
+  decodeEntraJwt,
+  getSavedEntraJwt,
+  handleEntraRedirectIfPresent,
+  mapClaimsToTeamAccount,
+  saveEntraJwtSession,
+  startEntraMsalLoginRedirect,
+} from './utils/msalEntraClient';
 
 type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -131,8 +135,9 @@ export function App() {
   }, [isDark, themePref]);
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [currentUser, setCurrentUser] = useState<TeamMemberAccount>(TEAM_ACCOUNTS[0]);
-  const [loginEmailInput, setLoginEmailInput] = useState<string>(TEAM_ACCOUNTS[0].email);
+  const [currentUser, setCurrentUser] = useState<TeamMemberAccount>(
+    INITIAL_UNAUTHENTICATED_USER
+  );
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
@@ -215,9 +220,9 @@ export function App() {
     }
   };
 
-  const [identities, setIdentities] = useState<VulnerableIdentity[]>(INITIAL_IDENTITIES);
-  const [extraBatchLoaded, setExtraBatchLoaded] = useState<boolean>(false);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(INITIAL_AUDIT_LOGS);
+  const [identities, setIdentities] = useState<VulnerableIdentity[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [scoreHistory, setScoreHistory] = useState<SecScoreRecord[]>([]);
   const [trendPeriod, setTrendPeriod] = useState<'monthly' | 'weekly'>('monthly');
 
   const [identitySearch, setIdentitySearch] = useState<string>('');
@@ -278,6 +283,14 @@ export function App() {
   );
   const [containers, setContainers] = useState<ContainerStatusItem[]>(INITIAL_CONTAINERS);
 
+  const [scannedBaseKpis, setScannedBaseKpis] = useState<{
+    totalIdentities: number;
+    sinMfa: number;
+    riskSessions: number;
+    inactiveAccounts: number;
+  } | null>(null);
+  const [jwtTokenInput, setJwtTokenInput] = useState<string>('');
+
   const remediatedCriticalCount = useMemo(
     () => identities.filter((u) => u.riskType === 'critical' && u.remediated).length,
     [identities]
@@ -291,35 +304,60 @@ export function App() {
     [identities]
   );
 
-  const kpiTotalIdentities = 1245 + (extraBatchLoaded ? EXTRA_GRAPH_IDENTITIES.length : 0);
-  const kpiSinMfa = Math.max(0, 48 - remediatedMfaCount);
-  const kpiRiskSessions = Math.max(0, 7 - remediatedCriticalCount);
-  const kpiInactiveAccounts = Math.max(0, 156 - remediatedInactiveCount);
+  const kpiTotalIdentities = scannedBaseKpis
+    ? scannedBaseKpis.totalIdentities
+    : identities.length;
+  const kpiSinMfa = useMemo(
+    () => identities.filter((u) => u.mfaStatus === 'Pendiente' && !u.remediated).length,
+    [identities]
+  );
+  const kpiRiskSessions = useMemo(
+    () => identities.filter((u) => u.riskType === 'critical' && !u.remediated).length,
+    [identities]
+  );
+  const kpiInactiveAccounts = useMemo(
+    () => identities.filter((u) => u.riskType === 'inactive' && !u.remediated).length,
+    [identities]
+  );
   const totalInRiskCount = Math.max(1, kpiSinMfa + kpiRiskSessions + kpiInactiveAccounts);
 
   const activeTrendData = useMemo(() => {
-    const baseSeries =
-      trendPeriod === 'monthly' ? MONTHLY_SEC_SCORE_HIST : WEEKLY_SEC_SCORE_HIST;
+    if (scoreHistory.length > 0) {
+      return scoreHistory;
+    }
+    if (kpiTotalIdentities === 0) {
+      return [];
+    }
+    const today = new Date().toISOString().substring(0, 10);
     const totalRemediated =
       remediatedCriticalCount + remediatedMfaCount + remediatedInactiveCount;
-    return baseSeries.map((point, index) => {
-      if (index === baseSeries.length - 1) {
-        return {
-          ...point,
-          no_mfa_cnt: kpiSinMfa,
-          total_usrs: kpiTotalIdentities,
-          scorePct: Math.min(99, point.scorePct + totalRemediated * 2),
-        };
-      }
-      return point;
-    });
+    const currentScore =
+      kpiTotalIdentities > 0
+        ? Math.min(
+            100,
+            Math.round(
+              ((kpiTotalIdentities - kpiSinMfa) / kpiTotalIdentities) * 100
+            ) +
+              totalRemediated * 2
+          )
+        : 100;
+
+    return [
+      {
+        label: 'Escaneo Actual',
+        scorePct: currentScore,
+        no_mfa_cnt: kpiSinMfa,
+        total_usrs: kpiTotalIdentities,
+        scan_dt: today,
+      },
+    ];
   }, [
-    trendPeriod,
+    scoreHistory,
+    kpiTotalIdentities,
+    kpiSinMfa,
     remediatedCriticalCount,
     remediatedMfaCount,
     remediatedInactiveCount,
-    kpiSinMfa,
-    kpiTotalIdentities,
   ]);
 
   const filteredIdentities = useMemo(() => {
@@ -405,75 +443,202 @@ export function App() {
     setIsProfileMenuOpen(false);
   };
 
-  const handleSelectAccountInLogin = (account: TeamMemberAccount) => {
-    if (!account || !isValidEmailUpn(account.email)) return;
-    setCurrentUser(account);
-    setLoginEmailInput(account.email);
+  const syncScanAndAuditFromBackend = async (tokenOverride?: string) => {
+    try {
+      const headers = buildSecureRequestHeaders(csrfToken, tokenOverride);
+      const [scanRes, logsRes] = await Promise.all([
+        fetch(`${envConfig.apiBaseUrl}/api/security/scan`, {
+          method: 'GET',
+          headers,
+        }),
+        fetch(`${envConfig.apiBaseUrl}/api/security/audit-logs`, {
+          method: 'GET',
+          headers,
+        }),
+      ]);
+
+      if (scanRes.status === 401 || scanRes.status === 403) {
+        const errBody = await scanRes.json().catch(() => ({}));
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Claim JWT: Admin',
+          reason:
+            errBody.message ||
+            'Acceso denegado: Su JWT de Entra ID no contiene el permiso "Admin" en sus claims.',
+        });
+        return false;
+      }
+
+      if (!scanRes.ok) {
+        const errBody = await scanRes.json().catch(() => ({}));
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Permiso de Aplicación: User.Read.All',
+          reason:
+            errBody.technical_reason ||
+            errBody.message ||
+            'No se pudo completar el escaneo de Microsoft Graph API. Verifique los permisos de la aplicación en Entra ID.',
+        });
+        return false;
+      }
+
+      if (scanRes.ok) {
+        const scanData = await scanRes.json();
+        if (Array.isArray(scanData.identities)) {
+          setIdentities(scanData.identities);
+        }
+        if (scanData.kpis) {
+          setScannedBaseKpis({
+            totalIdentities: Number(scanData.kpis.totalIdentities) || 0,
+            sinMfa: Number(scanData.kpis.sinMfa) || 0,
+            riskSessions: Number(scanData.kpis.riskSessions) || 0,
+            inactiveAccounts: Number(scanData.kpis.inactiveAccounts) || 0,
+          });
+        }
+        if (scanData.auditLog) {
+          setAuditLogs((prev) => [scanData.auditLog, ...prev]);
+        }
+      }
+
+      if (logsRes.ok) {
+        const logsData = await logsRes.json();
+        if (Array.isArray(logsData.auditLogs)) {
+          setAuditLogs(logsData.auditLogs);
+        }
+        if (Array.isArray(logsData.scoreHistory)) {
+          setScoreHistory(logsData.scoreHistory);
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const msalResult = await handleEntraRedirectIfPresent(
+          envConfig.apiBaseUrl,
+          envConfig.defaultTenantId,
+          envConfig.defaultClientId
+        );
+        if (!active) return;
+
+        if (msalResult) {
+          if (!msalResult.hasAdminRole) {
+            const receivedRoles = (msalResult.claims.roles || []).join(', ') || 'Ninguno';
+            setGraphErrorModal({
+              open: true,
+              missingScope: 'Rol de Aplicación: Admin (Entra ID)',
+              reason: `Autenticación exitosa en Microsoft como "${msalResult.account.email}", pero su cuenta no tiene asignado el rol "Admin" en el App Registration de Entra ID. Roles detectados en el JWT: [${receivedRoles}].`,
+            });
+            showToast('Acceso denegado: Se requiere el rol Admin en Entra ID.', 'warning');
+            return;
+          }
+
+          setCurrentUser(msalResult.account);
+          setIsAuthenticated(true);
+          setActiveTab('dashboard');
+          showToast(
+            `Autenticado con Entra ID como ${msalResult.account.fullName} (Rol Admin validado).`,
+            'success'
+          );
+          await syncScanAndAuditFromBackend(msalResult.jwt);
+          return;
+        }
+
+        const existingJwt = getSavedEntraJwt();
+        if (existingJwt) {
+          const claims = decodeEntraJwt(existingJwt);
+          if (claims && checkHasAdminClaim(claims)) {
+            const acc = mapClaimsToTeamAccount(claims);
+            setCurrentUser(acc);
+            setIsAuthenticated(true);
+            await syncScanAndAuditFromBackend(existingJwt);
+          }
+        }
+      } catch (err) {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : 'Error en retorno MSAL Entra ID';
+        console.error('❌ Error procesando retorno de Microsoft Entra ID:', err);
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Intercambio OAuth / Permisos Entra ID',
+          reason: `No se pudo completar el acceso con Entra ID: ${msg}`,
+        });
+        showToast(msg, 'warning');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleMsalEntraLogin = async () => {
+    try {
+      setIsLoggingIn(true);
+      showToast('Redirigiendo a Microsoft Entra ID (MSAL OAuth 2.0 PKCE)...', 'info');
+      await startEntraMsalLoginRedirect(tenantIdInput, clientIdInput);
+    } catch (error) {
+      setIsLoggingIn(false);
+      console.error('Error al iniciar login MSAL:', error);
+      showToast('No fue posible iniciar el flujo MSAL con Entra ID.', 'warning');
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const sanitizedEmail = sanitizeTextInput(loginEmailInput, 150).trim();
-      if (!isValidEmailUpn(sanitizedEmail)) {
-        showToast('Formato de correo electrónico inválido.', 'warning');
+      setIsLoggingIn(true);
+
+      // Validación con token JWT de Microsoft Entra ID
+      if (jwtTokenInput.trim().length > 20) {
+        const rawJwt = jwtTokenInput.trim().replace(/^Bearer\s+/i, '');
+        const claims = decodeEntraJwt(rawJwt);
+        if (!claims) {
+          setIsLoggingIn(false);
+          showToast('El token JWT ingresado no tiene un formato válido.', 'warning');
+          return;
+        }
+
+        if (!checkHasAdminClaim(claims)) {
+          setIsLoggingIn(false);
+          setGraphErrorModal({
+            open: true,
+            missingScope: 'Claim JWT: Admin',
+            reason:
+              'El token JWT fue decodificado, pero no posee el permiso "Admin" en sus claims (roles/scp/wids).',
+          });
+          showToast('Acceso denegado: El JWT no tiene el claim Admin.', 'warning');
+          return;
+        }
+
+        saveEntraJwtSession(rawJwt);
+        const mappedAcc = mapClaimsToTeamAccount(claims);
+        setCurrentUser(mappedAcc);
+        setIsAuthenticated(true);
+        setActiveTab('dashboard');
+        setIsLoggingIn(false);
+        showToast(
+          `JWT Admin verificado: ${mappedAcc.fullName} (${mappedAcc.email}).`,
+          'success'
+        );
+        await syncScanAndAuditFromBackend(rawJwt);
         return;
       }
 
-      const matchedAccount =
-        TEAM_ACCOUNTS.find(
-          (acc) => acc.email.toLowerCase() === sanitizedEmail.toLowerCase()
-        ) || currentUser;
-
-      setCurrentUser(matchedAccount);
-      setIsLoggingIn(true);
-
-      window.setTimeout(() => {
-        setIsLoggingIn(false);
-        setIsAuthenticated(true);
-        setActiveTab('dashboard');
-        triggerSkeletonLoad(550);
-        showToast(
-          `Sesión iniciada como ${matchedAccount.fullName} (${matchedAccount.roleLabel}).`,
-          'success'
-        );
-      }, 380);
+      setIsLoggingIn(false);
+      showToast(
+        'Por favor haz clic en "Iniciar sesión con Microsoft Entra ID" o ingresa un Token JWT válido.',
+        'info'
+      );
     } catch (error) {
       setIsLoggingIn(false);
       console.error('Error durante el inicio de sesión:', error);
       showToast('Error al procesar la solicitud de inicio de sesión.', 'warning');
-    }
-  };
-
-  const handleSwitchAccountFromProfileMenu = (accountId: string) => {
-    try {
-      setIsProfileMenuOpen(false);
-      const targetAccount = TEAM_ACCOUNTS.find((a) => a.id === accountId);
-      if (!targetAccount || targetAccount.id === currentUser.id) return;
-
-      setProfileModalUserId(null);
-      setConfirmModalUserId(null);
-      setSelectedAuditLogId(null);
-      setTrendDetailPopup(null);
-      setIsExportModalOpen(false);
-
-      const nextTab: TabId =
-        activeTab === 'modules' && !targetAccount.permissions.canManageModulesAndRoles
-          ? 'dashboard'
-          : activeTab;
-
-      triggerSkeletonLoad(480, () => {
-        setCurrentUser(targetAccount);
-        setLoginEmailInput(targetAccount.email);
-        setActiveTab(nextTab);
-      });
-
-      showToast(
-        `Cuenta activa: ${targetAccount.fullName} (${targetAccount.roleLabel})`,
-        'info'
-      );
-    } catch (error) {
-      console.error('Error al cambiar de cuenta:', error);
     }
   };
 
@@ -488,6 +653,8 @@ export function App() {
   };
 
   const handleLogout = () => {
+    clearEntraJwtSession();
+    setJwtTokenInput('');
     setIsProfileMenuOpen(false);
     setProfileModalUserId(null);
     setConfirmModalUserId(null);
@@ -496,14 +663,10 @@ export function App() {
     setIsExportModalOpen(false);
     setActiveTab('dashboard');
     setIsAuthenticated(false);
-    showToast('Sesión cerrada correctamente.', 'info');
+    showToast('Sesión de Entra ID cerrada correctamente.', 'info');
   };
 
   const handleSelectRiskCategoryFromWidget = (category: RiskCategory | 'all') => {
-    if (category === 'inactive' && !extraBatchLoaded) {
-      setIdentities((prev) => [...prev, ...EXTRA_GRAPH_IDENTITIES]);
-      setExtraBatchLoaded(true);
-    }
     setRiskCategoryFilter(category);
   };
 
@@ -513,7 +676,7 @@ export function App() {
     setConfirmModalUserId(user.id);
   };
 
-  const handleConfirmRemediation = () => {
+  const handleConfirmRemediation = async () => {
     try {
       if (!confirmModalUser || !currentUser.permissions.canExecuteRemediation) return;
       const targetUser = confirmModalUser;
@@ -522,6 +685,40 @@ export function App() {
       const safeScore = clampNumericRange(targetUser.riskScore, 0, 100);
       if (safeScore < 0) return;
 
+      // Llamada real al Backend (POST /api/security/remediate) protegido con JWT Admin
+      const response = await fetch(`${envConfig.apiBaseUrl}/api/security/remediate`, {
+        method: 'POST',
+        headers: buildSecureRequestHeaders(csrfToken),
+        body: JSON.stringify({
+          targetUserId: targetUser.id,
+          targetUserEmail: targetUser.email,
+          actionCode: targetUser.actionCode,
+          ip: targetUser.ipHistory[0]?.ip || 'Microsoft Graph API',
+        }),
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        const errData = await response.json().catch(() => ({}));
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Claim JWT: Admin',
+          reason:
+            errData.message ||
+            'No autorizado: El endpoint de remediación requiere un JWT de Entra ID con el claim "Admin".',
+        });
+        return;
+      }
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        showToast(
+          errData.message || 'No fue posible completar la remediación en el servidor.',
+          'warning'
+        );
+        return;
+      }
+
+      const resultData = await response.json();
       setIdentities((prev) =>
         prev.map((item) =>
           item.id === targetUser.id
@@ -535,60 +732,96 @@ export function App() {
         )
       );
 
-      const nowUtc =
-        new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
-
-      const newLog: AuditLogEntry = {
-        id: Date.now(),
-        created_at: nowUtc,
-        adm_usr: currentUser.email,
-        adm_name: currentUser.fullName,
-        usr_role: currentUser.roleCode,
-        act_code: targetUser.actionCode,
-        actionLabel: targetUser.actionText,
-        tgt_usr: targetUser.email,
-        details: {
-          ip: targetUser.ipHistory[0]?.ip || '190.14.22.1',
-          httpStatus: 'Exitoso',
-          graphEndpoint: targetUser.graphEndpoint,
-        },
-      };
-
-      setAuditLogs((prev) => [newLog, ...prev]);
+      if (resultData.auditLog) {
+        setAuditLogs((prev) => [resultData.auditLog, ...prev]);
+      }
+      if (Array.isArray(resultData.scoreHistory)) {
+        setScoreHistory(resultData.scoreHistory);
+      }
       showToast(
-        `Acción "${targetUser.actionText}" aplicada a ${targetUser.name}`,
+        `Remediación "${targetUser.actionText}" ejecutada en Graph API y registrada en PostgreSQL.`,
         'success'
       );
     } catch (error) {
       console.error('Error al ejecutar remediación:', error);
-      showToast('Error al registrar la acción de remediación.', 'warning');
+      showToast('Error al comunicar la remediación con el Backend.', 'warning');
     }
   };
 
-  const handleRescanEnvironment = () => {
+  const handleRescanEnvironment = async () => {
     setIsRescanning(true);
-    showToast('Iniciando escaneo de seguridad del entorno...', 'info');
-    triggerSkeletonLoad(700, () => {
-      const nowUtc =
-        new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
-      const scanLog: AuditLogEntry = {
-        id: Date.now(),
-        created_at: nowUtc,
-        adm_usr: currentUser.email,
-        adm_name: currentUser.fullName,
-        usr_role: currentUser.roleCode,
-        act_code: 'TENANT_SCAN',
-        actionLabel: 'Escaneo Automático de Seguridad',
-        tgt_usr: 'Directorio General',
-        details: {
-          httpStatus: 'Completado',
-          graphEndpoint: 'Escaneo General',
-        },
-      };
-      setAuditLogs((prev) => [scanLog, ...prev]);
+    showToast('Consultando Microsoft Graph API (/users) y actualizando BD...', 'info');
+
+    try {
+      const response = await fetch(`${envConfig.apiBaseUrl}/api/security/scan`, {
+        method: 'GET',
+        headers: buildSecureRequestHeaders(csrfToken),
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        setIsRescanning(false);
+        const errData = await response.json().catch(() => ({}));
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Claim JWT: Admin',
+          reason:
+            errData.message ||
+            'El endpoint /api/security/scan requiere un JWT de Entra ID con el claim "Admin".',
+        });
+        return;
+      }
+
+      if (!response.ok) {
+        setIsRescanning(false);
+        const errData = await response.json().catch(() => ({}));
+        setGraphErrorModal({
+          open: true,
+          missingScope: 'Permiso de Aplicación: User.Read.All',
+          reason:
+            errData.technical_reason ||
+            errData.message ||
+            'No se pudo completar el escaneo de Microsoft Graph API. Verifique que la aplicación tenga asignado el permiso de aplicación User.Read.All con consentimiento de administrador en Entra ID.',
+        });
+        showToast(
+          errData.message || 'Error al ejecutar escaneo con Graph API.',
+          'warning'
+        );
+        return;
+      }
+
+      const data = await response.json();
+      triggerSkeletonLoad(500, () => {
+        if (Array.isArray(data.identities)) {
+          setIdentities(data.identities);
+        }
+        if (data.kpis) {
+          setScannedBaseKpis({
+            totalIdentities: Number(data.kpis.totalIdentities) || 0,
+            sinMfa: Number(data.kpis.sinMfa) || 0,
+            riskSessions: Number(data.kpis.riskSessions) || 0,
+            inactiveAccounts: Number(data.kpis.inactiveAccounts) || 0,
+          });
+        }
+        if (Array.isArray(data.auditLogs)) {
+          setAuditLogs(data.auditLogs);
+        } else if (data.auditLog) {
+          setAuditLogs((prev) => [data.auditLog, ...prev]);
+        }
+        if (Array.isArray(data.scoreHistory)) {
+          setScoreHistory(data.scoreHistory);
+        }
+        setIsRescanning(false);
+        showToast(
+          `Escaneo Graph API completado (${data.kpis?.totalIdentities ?? 0} usuarios reales sincronizados desde Entra ID).`,
+          'success'
+        );
+      });
+      return;
+    } catch (netErr) {
       setIsRescanning(false);
-      showToast('Escaneo completado. 0 nuevas amenazas encontradas.', 'success');
-    });
+      const errMsg = netErr instanceof Error ? netErr.message : 'Error de conexión con el backend';
+      showToast(`Error al contactar el servidor: ${errMsg}`, 'warning');
+    }
   };
 
   const hasAnyExportSectionSelected =
@@ -718,16 +951,7 @@ export function App() {
   };
 
   const handleLoadMoreIdentities = () => {
-    if (extraBatchLoaded) {
-      showToast('Todos los registros adicionales ya están en vista.', 'info');
-      return;
-    }
-    setIdentities((prev) => [...prev, ...EXTRA_GRAPH_IDENTITIES]);
-    setExtraBatchLoaded(true);
-    showToast(
-      `Se sincronizaron ${EXTRA_GRAPH_IDENTITIES.length} identidades adicionales.`,
-      'success'
-    );
+    showToast('Todas las identidades escaneadas desde Microsoft Entra ID están en pantalla.', 'info');
   };
 
   const handleTestBackendConnection = async () => {
@@ -975,46 +1199,19 @@ export function App() {
                         </span>
                       </div>
 
-                      <div className="py-1.5 border-b border-slate-100 dark:border-slate-700/60">
-                        <div className="px-4 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                          Cambiar de cuenta
+                      <div className="py-2 px-4 border-b border-slate-100 dark:border-slate-700/60 font-mono text-[11px] space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 font-sans mb-1">
+                          Sesión Microsoft Entra ID
                         </div>
-                        {TEAM_ACCOUNTS.map((account) => {
-                          const isCurrent = account.id === currentUser.id;
-                          return (
-                            <button
-                              type="button"
-                              key={account.id}
-                              onClick={() => handleSwitchAccountFromProfileMenu(account.id)}
-                              className={`w-full px-4 py-2 text-left flex items-center justify-between gap-2 text-xs cursor-pointer ${
-                                isCurrent
-                                  ? 'bg-brand-50/70 dark:bg-brand-950/40 text-brand-700 dark:text-brand-300 font-semibold'
-                                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <div
-                                  className="w-6 h-6 rounded-full flex items-center justify-center text-white text-[10px] font-bold shrink-0"
-                                  style={{ backgroundColor: `#${account.avatarBg}` }}
-                                >
-                                  {account.initials}
-                                </div>
-                                <div className="truncate">
-                                  <div className="truncate">{account.fullName}</div>
-                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                                    {account.roleLabel}
-                                  </div>
-                                </div>
-                              </div>
-                              {isCurrent && (
-                                <Icon
-                                  name="check"
-                                  className="w-4 h-4 text-brand-600 dark:text-brand-400 shrink-0"
-                                />
-                              )}
-                            </button>
-                          );
-                        })}
+                        <div className="text-slate-600 dark:text-slate-300">
+                          <span className="text-slate-400 font-sans">Rol:</span> {currentUser.roleLabel}
+                        </div>
+                        <div className="text-slate-600 dark:text-slate-300 truncate">
+                          <span className="text-slate-400 font-sans">Tenant:</span> {envConfig.defaultTenantId}
+                        </div>
+                        <div className="text-slate-600 dark:text-slate-300">
+                          <span className="text-slate-400 font-sans">Estado:</span> Token JWT Verificado
+                        </div>
                       </div>
 
                       <div className="py-2 px-4 border-b border-slate-100 dark:border-slate-700/60">
@@ -1136,70 +1333,50 @@ export function App() {
                 Iniciar sesión
               </h1>
 
-              <form onSubmit={handleLoginSubmit} className="space-y-4">
-                <div>
-                  <input
-                    type="email"
-                    required
-                    maxLength={150}
-                    value={loginEmailInput}
-                    onChange={(e) => setLoginEmailInput(sanitizeTextInput(e.target.value, 150))}
-                    className="w-full bg-transparent border-b border-slate-300 dark:border-slate-600 focus:border-brand-500 dark:focus:border-brand-500 py-2 text-slate-900 dark:text-white text-sm outline-none"
-                    placeholder="Correo electrónico"
-                  />
-                </div>
+              <div className="space-y-4">
+                <button
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={handleMsalEntraLogin}
+                  className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 dark:bg-brand-600 dark:hover:bg-brand-500 text-white text-sm font-semibold rounded-xl shadow-sm flex items-center justify-center gap-2.5 cursor-pointer transition-colors"
+                >
+                  <Icon name="shield-check" className="w-5 h-5" />
+                  {isLoggingIn
+                    ? 'Redirigiendo a Entra ID...'
+                    : 'Iniciar sesión con Microsoft Entra ID'}
+                </button>
 
-                <div className="pt-2">
-                  <span className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">
-                    Seleccionar cuenta del proyecto:
+                <div className="relative flex items-center justify-center my-4">
+                  <div className="border-t border-slate-200 dark:border-slate-700 w-full" />
+                  <span className="bg-white dark:bg-[#1e2433] px-3 text-[11px] font-mono text-slate-400 uppercase tracking-wider shrink-0">
+                    o validar con Token JWT
                   </span>
-                  <div className="space-y-2">
-                    {TEAM_ACCOUNTS.map((acc) => {
-                      const isSelected = currentUser.id === acc.id;
-                      return (
-                        <button
-                          type="button"
-                          key={acc.id}
-                          onClick={() => handleSelectAccountInLogin(acc)}
-                          className={`w-full text-left px-3 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2 cursor-pointer ${
-                            isSelected
-                              ? 'border-brand-500 bg-brand-50/70 dark:bg-brand-950/40 text-slate-900 dark:text-white font-semibold'
-                              : 'border-slate-200 dark:border-slate-700/60 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 truncate">
-                            <div
-                              className="w-7 h-7 rounded-full flex items-center justify-center text-white text-[11px] font-bold shrink-0"
-                              style={{ backgroundColor: `#${acc.avatarBg}` }}
-                            >
-                              {acc.initials}
-                            </div>
-                            <div className="truncate">
-                              <div className="truncate">{acc.fullName}</div>
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                                {acc.email}
-                              </div>
-                            </div>
-                          </div>
-                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 shrink-0">
-                            {acc.roleLabel}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <div className="border-t border-slate-200 dark:border-slate-700 w-full" />
                 </div>
 
-                <div className="flex justify-end pt-4">
+                <form onSubmit={handleLoginSubmit} className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                      Token Bearer JWT (con claim &quot;Admin&quot;):
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={jwtTokenInput}
+                      onChange={(e) => setJwtTokenInput(e.target.value)}
+                      placeholder="eyJhbGciOiJSUzI1NiIs..."
+                      className="w-full bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-brand-500 resize-none"
+                    />
+                  </div>
+
                   <button
                     type="submit"
-                    disabled={isLoggingIn}
-                    className="px-6 py-2 bg-blue-600 hover:bg-blue-700 dark:bg-[#2563eb] dark:hover:bg-blue-600 text-white text-sm font-semibold rounded-lg shadow-sm focus-visible:ring-2 focus-visible:ring-blue-500 flex items-center gap-2 cursor-pointer"
+                    disabled={isLoggingIn || !jwtTokenInput.trim()}
+                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 dark:bg-[#2563eb] dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-xl shadow-sm flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    {isLoggingIn ? 'Autenticando...' : 'Siguiente'}
+                    {isLoggingIn ? 'Validando Claims...' : 'Acceder con Token JWT'}
                   </button>
-                </div>
-              </form>
+                </form>
+              </div>
             </div>
 
             <div className="mt-6 w-full max-w-md">

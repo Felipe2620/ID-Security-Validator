@@ -28,6 +28,17 @@ export const SecurityTrendChart: React.FC<SecurityTrendChartProps> = ({
   const minY = 50;
   const maxY = 100;
 
+  if (!data || data.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center h-52 text-center text-xs text-slate-400 dark:text-slate-500 font-mono">
+        <span>Sin cortes históricos de escaneo en la base de datos</span>
+        <span className="text-[10px] text-slate-500 dark:text-slate-600 mt-1">
+          Ejecuta "Re-escanear Entorno" para registrar el primer corte en PostgreSQL
+        </span>
+      </div>
+    );
+  }
+
   const points = data.map((item, idx) => {
     const x =
       data.length > 1
